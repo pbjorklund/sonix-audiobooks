@@ -64,6 +64,7 @@ done
 [[ -s $WORK/display ]]
 DISPLAY="localhost:$(<"$WORK/display")"
 export DISPLAY SDL_VIDEODRIVER=x11
+start_player() {
 (cd "$WORK/run"; exec env SONIX_SD_ROOT="$CARD" SONIX_CONFIG="$WORK/config.ini" SONIX_LOG="$WORK/player.log" SONIX_CONFIRM_DUMP=1 "$ROOT/sonix-player/sonix_player_host") >"$WORK/player.stdout" 2>&1 &
 PLAYER=$!
 WINDOW=
@@ -74,6 +75,8 @@ for ((i=0; i<100; i++)); do
 done
 [[ -n $WINDOW ]]
 sleep 1
+}
+start_player
 click() { xdotool mousemove --window "$WINDOW" "$1" "$2" click 1; sleep .8; }
 shot() { scrot -o "$WORK/$1.png"; }
 assert_label() {
@@ -125,9 +128,23 @@ if [[ ${1:-} == home ]]; then
     printf 'Home shortcuts, Back, and moved entry points passed.\n'
     exit 0
 fi
-click 356 160
-click 125 219
-shot home
+open_tidal_home() {
+    click 356 160
+    for ((i=0;i<20;i++)); do
+        shot streaming-ready
+        if assert_label streaming-ready Audiobookshelf; then break; fi
+        sleep .2
+    done
+    assert_label streaming-ready Audiobookshelf
+    click 125 219
+    for ((i=0;i<20;i++)); do
+        shot home
+        if assert_label home Downloads; then return; fi
+        sleep .2
+    done
+    return 1
+}
+open_tidal_home
 if [[ ${1:-} == queue-all ]]; then
     touch "$WORK/queue-all" "$WORK/release-22" "$WORK/release-31" "$WORK/release-32" "$WORK/release-33"
     kept="$CARD/Music/Tidal/Fixture Artist/Fixture Album [21]"
@@ -369,6 +386,14 @@ if [[ ${1:-} == quality ]]; then
     printf 'TIDAL quality prompts: album cancel and upgrade, track downgrade, old copy retained in flight, linked import untouched.\n'
     exit 0
 fi
+refresh_album_list() {
+    click 430 88
+    shot refresh-menu
+    local y
+    y=$(tesseract "$WORK/refresh-menu.png" stdout --psm 11 tsv 2>/dev/null | awk -F '	' '$12=="Refresh" {print int($8+$10/2-50); exit}')
+    [[ -n $y ]]
+    click 320 "$y"
+}
 if [[ ${1:-} == cache ]]; then
     touch "$WORK/fixture-cover"
     mkdir -p "$CARD/.local/qobuz-art"
@@ -384,6 +409,9 @@ if [[ ${1:-} == cache ]]; then
     click 43 88
     touch "$WORK/hold-favourites" "$WORK/updated-favourites"
     click 180 524
+    [[ ! -e $WORK/favourites-refresh-started ]]
+    [[ $(grep -c "GET /users/1/favorites/albums?" "$WORK/mock.log") == 1 ]]
+    refresh_album_list
     wait_started
     shot cache-while-held
     assert_label cache-while-held 'Fixture Album'
@@ -411,6 +439,7 @@ assert r > 225 and g < 40 and b > 155, "cached cover missing while catalogue req
     click 43 88
     touch "$WORK/hold-favourites" "$WORK/reject-favourites"
     click 180 524
+    refresh_album_list
     wait_started
     rm "$WORK/hold-favourites" "$WORK/favourites-refresh-started"
     sleep 1
@@ -421,6 +450,7 @@ assert r > 225 and g < 40 and b > 155, "cached cover missing while catalogue req
     touch "$WORK/hold-favourites"
     rm "$WORK/reject-favourites"
     click 180 524
+    refresh_album_list
     wait_started
     click 43 88
     click 190 200
@@ -429,7 +459,15 @@ assert r > 225 and g < 40 and b > 155, "cached cover missing while catalogue req
     shot cache-left-view
     assert_label cache-left-view Downloads
     if assert_label cache-left-view 'Updated Fixture'; then exit 1; fi
-    printf 'TIDAL cached lists: immediate rows, small spinner, update, server error and stale response passed.\n'
+    reads=$(grep -c 'GET /users/1/favorites/albums?' "$WORK/mock.log")
+    kill "$PLAYER"; wait "$PLAYER" || true; PLAYER=''
+    touch "$WORK/reject-favourites"
+    start_player
+    open_tidal_home; click 180 524
+    shot cache-restarted
+    assert_label cache-restarted 'Updated Fixture'
+    [[ $(grep -c 'GET /users/1/favorites/albums?' "$WORK/mock.log") == "$reads" ]]
+    printf 'TIDAL cached lists: warm and restarted opens made no collection request; explicit refresh, error and stale response passed.\n'
     exit 0
 fi
 if [[ ${1:-} == local ]]; then
@@ -493,10 +531,10 @@ if [[ ${1:-} == saved ]]; then
     touch "$WORK/reject-saved"
     click 180 309
     shot saved-rejected
-    assert_label saved-rejected 403
+    assert_label saved-rejected 'Local Bookmark'
     rm "$WORK/reject-saved"
-    sleep 2
-    click 180 309
+    refresh_album_list
+    sleep 1
     shot account-saved
     assert_label account-saved 'Account Saved'
     assert_label account-saved 'Saved Artist'
@@ -507,6 +545,8 @@ if [[ ${1:-} == saved ]]; then
     printf 'tidal_id=21\nalbum_id=21\n' >"$album/Imported.flac.tags"
     click 43 88
     click 180 309
+    [[ $(grep -c 'GET /userCollectionSaveForLaters' "$WORK/mock.log") == 3 ]]
+    refresh_album_list
     sleep 1
     shot saved-folder
     assert_label saved-folder 'Folder found on SD'
@@ -540,7 +580,7 @@ if [[ ${1:-} == saved ]]; then
     click 43 88
     click 180 309
     shot saved-added
-    assert_label saved-added 'Account Saved'
+    assert_label saved-added 'Fixture Album'
     assert_label saved-added 'Local Bookmark'
     [[ $(grep -c 'POST /userCollectionSaveForLaters/me/relationships/items' "$WORK/mock.log") == 1 ]]
     [[ $(grep -c 'DELETE /userCollectionSaveForLaters/me/relationships/items' "$WORK/mock.log") == 1 ]]
@@ -624,7 +664,7 @@ assert sum(min(p[(600*y+x)*3:(600*y+x)*3+3]) > 150 for y in range(228,260) for x
     click 43 88
     shot album-complete
     assert_label album-complete Downloaded
-    [[ $(grep -c 'GET /users/1/favorites/albums?' "$WORK/mock.log") == 2 ]]
+    [[ $(grep -c 'GET /users/1/favorites/albums?' "$WORK/mock.log") == 1 ]]
     click 43 88
     cp "$WORK/mock.log" "$WORK/before-download-browse.log"
     click 190 200

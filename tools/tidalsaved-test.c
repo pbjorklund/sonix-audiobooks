@@ -28,6 +28,15 @@ int main(int argc, char **argv) {
 	assert(tidalsaved_set(root, &a, false));
 	assert(!tidalsaved_has(root, a.id_text));
 	assert(tidalsaved_list(root, 0, out, 2) == 1 && strcmp(out[0].id_text, b.id_text) == 0);
+	bool more=false; char cursor[512];
+	assert(tidalsaved_snapshot_store(root,"1:SE",1,&a,1,true,"page2"));
+	assert(tidalsaved_snapshot_load(root,"2:SE",1,out,2,&more,cursor)==-1);
+	assert(tidalsaved_snapshot_load(root,"1:SE",2,out,2,&more,cursor)==-1);
+	assert(tidalsaved_snapshot_load(root,"1:SE",1,out,2,&more,cursor)==1 && more && !strcmp(cursor,"page2") && !strcmp(out[0].artist,a.artist));
+	assert(tidalsaved_snapshot_store(root,"1:SE",1,&a,0,false,NULL));
+	assert(tidalsaved_snapshot_load(root,"1:SE",1,out,2,&more,cursor)==0 && !more);
+	assert(tidalsaved_snapshot_store(root,"1:SE",1,NULL,0,false,NULL));
+	assert(tidalsaved_snapshot_load(root,"1:SE",1,out,2,&more,cursor)==-1);
 	const long ids[] = {3, 1, 3, 2};
 	long actual[4];
 	tidal_playlist_t playlist[2];

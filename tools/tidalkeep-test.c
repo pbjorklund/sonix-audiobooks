@@ -335,6 +335,14 @@ int main(int argc, char **argv) {
 	assert(tidalcache_find(109, saved_path, sizeof(saved_path)));
 	assert(strstr(saved_path, "/Music/Tidal/Album Artist/Album 10 [al-9] [2024]/02-02 - Artist - A_B_ pièce_.m4a"));
 	assert(tidalcache_track_id(saved_path) == 109 && !tidalcache_owns(saved_path));
+	// Hiding the sidecar distinguishes a RAM hit from an identical disk rescan.
+	char tags[544], hidden_tags[552];
+	snprintf(tags,sizeof(tags),"%s.tags",saved_path); snprintf(hidden_tags,sizeof(hidden_tags),"%s.hidden",tags);
+	assert(rename(tags,hidden_tags)==0);
+	tidalcache_kept_album_counts(albums,counts,3); assert(counts[1]==2);
+	tidalcache_reset_album_counts(); tidalcache_kept_album_counts(albums,counts,3); assert(counts[1]==1);
+	assert(rename(hidden_tags,tags)==0); tidalcache_reset_album_counts();
+	tidalcache_kept_album_counts(albums,counts,3); assert(counts[1]==2);
 	// Same name from a distinct track must not overwrite the first download.
 	aac.id = 114;
 	make_file(114, "m4a");

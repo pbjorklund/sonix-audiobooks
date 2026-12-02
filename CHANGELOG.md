@@ -2,6 +2,10 @@
 
 All entries here are specific to Sonix Audiobooks. The project also inherits ongoing work from [Sonix Player](https://github.com/Tartarus6/sonix-player); upstream changes are not repeated line-by-line here.
 
+## Sonix Audiobooks 1.3.1.26 (2026-12-02)
+
+- **TIDAL:** Favourite albums and Saved for later reopen without contacting TIDAL. Use **Refresh** in the list menu for changes made on another device. Sonix remembers albums on the card between sessions and updates download badges without rereading every track's tags.
+
 ## Sonix Audiobooks 1.3.1.25 (2026-11-28)
 
 - **TIDAL:** Choose **Download all albums** from the menu in **Favourite albums** or **Saved for later**. After confirmation, the player queues missing tracks, including from albums beyond the visible page. Existing downloads stay at their current quality.

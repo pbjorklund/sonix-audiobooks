@@ -127,6 +127,7 @@ typedef struct {
 	bool local_folder;
 } tidal_album_t;
 
+int tidal_saved_album_page(tidal_album_t *out, int max, char cursor[512]);
 int tidal_saved_albums(tidal_album_t *out, int max);
 // Visit album IDs from every Saved for later page, without the display limit.
 bool tidal_saved_album_visit(bool (*visit)(const char *, void *), void *user);
@@ -163,6 +164,7 @@ void tidal_init(void);
 bool tidal_configured(void);
 
 bool tidal_logged_in(void);
+void tidal_collection_scope(char *out, size_t size);
 const char *tidal_display_name(void); // empty when not logged in
 
 // Forgets the tokens, both here and in the configuration.

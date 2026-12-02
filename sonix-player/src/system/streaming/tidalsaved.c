@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 
 #include "src/system/db/sqlite3.h"
@@ -33,6 +34,89 @@ static sqlite3 *open_db(const char *root, bool write) {
 		return NULL;
 	}
 	return db;
+}
+
+// Position -1 is the header, so an empty result is distinct from a cache miss.
+bool tidalsaved_snapshot_store(const char *root, const char *scope, int list, const tidal_album_t *rows, int count, bool more, const char *cursor) {
+	if (!scope || !*scope || count < 0 || count > 200)
+		return false;
+	sqlite3 *db = open_db(root, true);
+	if (!db)
+		return false;
+	sqlite3_stmt *s = NULL;
+	bool ok = sqlite3_exec(db,
+						   "BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS album_lists_v1("
+						   "scope,list,pos,id,title,artist,cover,year,tracks,hires,account,more,folder,PRIMARY KEY(scope,list,pos))",
+						   NULL, NULL, NULL) == SQLITE_OK &&
+			  sqlite3_prepare_v2(db, "DELETE FROM album_lists_v1 WHERE scope=?1 AND list=?2", -1, &s, NULL) == SQLITE_OK && sqlite3_bind_text(s, 1, scope, -1, SQLITE_STATIC) == SQLITE_OK && sqlite3_bind_int(s, 2, list) == SQLITE_OK && sqlite3_step(s) == SQLITE_DONE;
+	sqlite3_finalize(s);
+	s = NULL;
+	if (ok && rows)
+		ok = sqlite3_prepare_v2(db, "INSERT INTO album_lists_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", -1, &s, NULL) == SQLITE_OK;
+	for (int i = -1; ok && rows && i < count; i++) {
+		const tidal_album_t empty = {0}, *a = i < 0 ? &empty : &rows[i];
+		const char *strings[] = {i < 0 && cursor ? cursor : a->id_text, a->title, a->artist, a->cover, a->released};
+		const int numbers[] = {a->track_count, a->hires, a->saved_on_account, more, a->local_folder};
+		ok = sqlite3_bind_text(s, 1, scope, -1, SQLITE_STATIC) == SQLITE_OK && sqlite3_bind_int(s, 2, list) == SQLITE_OK && sqlite3_bind_int(s, 3, i) == SQLITE_OK;
+		for (int k = 0; ok && k < 5; k++)
+			ok = sqlite3_bind_text(s, k + 4, strings[k], -1, SQLITE_TRANSIENT) == SQLITE_OK;
+		for (int k = 0; ok && k < 5; k++)
+			ok = sqlite3_bind_int(s, k + 9, numbers[k]) == SQLITE_OK;
+		ok = ok && sqlite3_step(s) == SQLITE_DONE;
+		sqlite3_reset(s);
+	}
+	sqlite3_finalize(s);
+	ok = ok && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+	sqlite3_close(db);
+	return ok;
+}
+
+static const char *column_text(sqlite3_stmt *, int);
+int tidalsaved_snapshot_load(const char *root, const char *scope, int list, tidal_album_t *rows, int max, bool *more, char cursor[512]) {
+	if (!scope || !*scope)
+		return -1;
+	sqlite3 *db = open_db(root, false);
+	if (!db)
+		return -1;
+	sqlite3_stmt *s = NULL;
+	int n = -1;
+	if (sqlite3_prepare_v2(db,
+						   "SELECT pos,id,title,artist,cover,year,tracks,hires,account,more,folder FROM album_lists_v1 "
+						   "WHERE scope=? AND list=? ORDER BY pos",
+						   -1, &s, NULL) == SQLITE_OK &&
+		sqlite3_bind_text(s, 1, scope, -1, SQLITE_STATIC) == SQLITE_OK && sqlite3_bind_int(s, 2, list) == SQLITE_OK) {
+		int rc;
+		while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
+			if (sqlite3_column_int(s, 0) != n || n >= max) {
+				n = -1;
+				break;
+			}
+			if (n == -1) {
+				if (cursor)
+					snprintf(cursor, 512, "%s", column_text(s, 1));
+				*more = sqlite3_column_int(s, 9) != 0;
+				n = 0;
+				continue;
+			}
+			tidal_album_t *a = &rows[n++];
+			*a = (tidal_album_t){0};
+			snprintf(a->id_text, sizeof(a->id_text), "%s", column_text(s, 1));
+			a->id = atol(a->id_text);
+			snprintf(a->title, sizeof(a->title), "%s", column_text(s, 2));
+			snprintf(a->artist, sizeof(a->artist), "%s", column_text(s, 3));
+			snprintf(a->cover, sizeof(a->cover), "%s", column_text(s, 4));
+			snprintf(a->released, sizeof(a->released), "%s", column_text(s, 5));
+			a->track_count = sqlite3_column_int(s, 6);
+			a->hires = sqlite3_column_int(s, 7) != 0;
+			a->saved_on_account = sqlite3_column_int(s, 8) != 0;
+			a->local_folder = sqlite3_column_int(s, 10) != 0;
+		}
+		if (rc != SQLITE_DONE)
+			n = -1;
+	}
+	sqlite3_finalize(s);
+	sqlite3_close(db);
+	return n;
 }
 
 bool tidalsaved_has(const char *root, const char *id) {

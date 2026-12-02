@@ -2,13 +2,14 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/time.h>
-#include <malloc.h>
 
 #include "src/gui/shell/confirm.h"
 #include "src/gui/fonts/fonts.h"
@@ -140,10 +141,17 @@ typedef struct {
 	void *rows;
 	int count;
 	bool more;
+	char cursor[512], scope[96];
+	bool local_only;
 	unsigned touched;
 } list_cache_t;
 static list_cache_t list_cache[TIDAL_LIST_CACHE_SLOTS];
-static unsigned cache_clock;
+static unsigned cache_clock, displayed_snapshot;
+static bool restored_snapshot, restored_more, local_only_snapshot;
+static char saved_cursor[512];
+static const char *tidal_card_root(void);
+static bool album_collection(job_kind_t kind) { return kind == JOB_FAV_ALBUMS || kind == JOB_SAVED_ALBUMS; }
+static int disk_list(job_kind_t kind) { return kind == JOB_FAV_ALBUMS ? 1 : 2; }
 static lv_obj_t *refresh_spinner;
 
 static size_t cache_row_size(job_kind_t kind) {
@@ -157,13 +165,23 @@ static bool same_cached_list(const job_t *a, const job_t *b) {
 }
 
 static list_cache_t *cache_find(const job_t *job) {
+	char scope[96];
+	tidal_collection_scope(scope, sizeof(scope));
 	for (int i = 0; i < TIDAL_LIST_CACHE_SLOTS; i++) {
-		if (list_cache[i].rows && same_cached_list(job, &list_cache[i].job)) return &list_cache[i];
+		if (list_cache[i].rows && !strcmp(list_cache[i].scope, scope) && same_cached_list(job, &list_cache[i].job))
+			return &list_cache[i];
 	}
 	return NULL;
 }
 
 static void cache_invalidate(job_kind_t kind) {
+	char scope[96];
+	tidal_collection_scope(scope, sizeof(scope));
+	if (scope[0])
+		for (int i = 1; i <= 2; i++) {
+			if (kind == JOB_NONE || (album_collection(kind) && disk_list(kind) == i))
+				tidalsaved_snapshot_store(tidal_card_root(), scope, i, NULL, 0, false, NULL);
+		}
 	for (int i = 0; i < TIDAL_LIST_CACHE_SLOTS; i++) {
 		if (kind != JOB_NONE && list_cache[i].job.kind != kind) continue;
 		free(list_cache[i].rows);
@@ -195,6 +213,8 @@ static pthread_cond_t result_taken = PTHREAD_COND_INITIALIZER;
 static job_kind_t result_kind;
 static char result_error[256];
 static char result_title[160];
+static tidal_album_t changed_saved_album;
+static bool saved_added;
 
 // The showcase that came back empty, as a slot among the three featured
 // entries; -1 when it worked.
@@ -208,8 +228,24 @@ static job_kind_t list_kind;
 static bool page_more;
 static bool page_loading;
 
+// If another foreground operation owns result_albums, hand a private RAM copy
+// to the worker instead of turning a cache hit into a disk or network load.
+static list_cache_t queued_snapshot;
 static unsigned submit(const job_t *job) {
+	list_cache_t copy = {0};
+	if (album_collection(job->kind) && !job->offset && !job->background && tidal_logged_in()) {
+		list_cache_t *entry = cache_find(job);
+		if (entry) {
+			copy = *entry;
+			size_t bytes = entry->count * sizeof(tidal_album_t);
+			copy.rows = malloc(bytes ? bytes : 1);
+			if (copy.rows)
+				memcpy(copy.rows, entry->rows, bytes);
+		}
+	}
 	pthread_mutex_lock(&job_lock);
+	free(queued_snapshot.rows);
+	queued_snapshot = copy;
 	pending = *job;
 	have_pending = true;
 	if (++job_serial == 0) ++job_serial;
@@ -465,13 +501,49 @@ static void do_track_remove(void *user) {
 	tidalsync_favorite_toggle(result_tracks[menu_index].id, false, row_sync_done, (void *)(intptr_t)1);
 }
 
+typedef struct {
+	tidal_album_t album;
+	bool add;
+	char scope[96], error[192];
+} album_change_t;
+static void patch_album(job_kind_t kind, const tidal_album_t *album, bool add);
+static void apply_favourite_change(void *user) {
+	album_change_t *change = user;
+	char scope[96];
+	tidal_collection_scope(scope, sizeof(scope));
+	if (!strcmp(scope, change->scope)) {
+		if (change->error[0])
+			gui_notify_popup(change->error);
+		else {
+			patch_album(JOB_FAV_ALBUMS, &change->album, change->add);
+			if (change->add)
+				added_toast_async(NULL);
+		}
+	}
+	free(change);
+}
+static void favourite_changed(bool ok, const char *error, void *user) {
+	album_change_t *change = user;
+	if (!ok)
+		snprintf(change->error, sizeof(change->error), "%s", error && *error ? error : tr("tidal_change_refused"));
+	if (!gui_post(apply_favourite_change, change))
+		free(change);
+}
+static void change_favourite_album(bool add) {
+	album_change_t *change = calloc(1, sizeof(*change));
+	if (!change)
+		return;
+	change->album = result_albums[menu_index];
+	change->add = add;
+	tidal_collection_scope(change->scope, sizeof(change->scope));
+	tidalsync_album_favorite(change->album.id_text, add, favourite_changed, change);
+}
 static void do_album_add(void *user) {
 	(void)user;
 	if (menu_index < 0 || menu_index >= result_count) {
 		return;
 	}
-	cache_invalidate(JOB_FAV_ALBUMS);
-	tidalsync_album_favorite(result_albums[menu_index].id_text, true, row_added_done, NULL);
+	change_favourite_album(true);
 }
 
 static void do_album_remove(void *user) {
@@ -479,7 +551,7 @@ static void do_album_remove(void *user) {
 	if (menu_index < 0 || menu_index >= result_count) {
 		return;
 	}
-	tidalsync_album_favorite(result_albums[menu_index].id_text, false, row_sync_done, (void *)(intptr_t)1);
+	change_favourite_album(false);
 }
 
 static void set_listen_later(void *user) {
@@ -488,17 +560,17 @@ static void set_listen_later(void *user) {
 		return;
 	}
 	const tidal_album_t *album = &result_albums[menu_index];
-	cache_invalidate(JOB_SAVED_ALBUMS);
 	if (!save && !album->saved_on_account && tidalsaved_has(tidal_card_root(), album->id_text)) {
 		if (!tidalsaved_set(tidal_card_root(), album, false)) gui_notify_popup("tidal_saved_failed");
-		else if (list_kind == JOB_SAVED_ALBUMS) reload_current_list();
+		else
+			patch_album(JOB_SAVED_ALBUMS, album, false);
 		return;
 	}
 	if (!wifi_is_connected() || !tidal_logged_in()) {
 		gui_notify_popup(!wifi_is_connected() ? "enable_wi_fi_first" : "tidal_sign_in_to_tidal");
 		return;
 	}
-	job_t job = {.kind = JOB_SAVE_ACCOUNT_ALBUM, .id = save};
+	job_t job = {.kind = JOB_SAVE_ACCOUNT_ALBUM, .id = save, .album_hint = *album};
 	snprintf(job.id_text, sizeof(job.id_text), "%s", album->id_text);
 	run(&job, "loading");
 }
@@ -830,6 +902,13 @@ static lv_obj_t *row_thumbs[TIDAL_MAX_HELD];
 static lv_obj_t *art_rows[TIDAL_MAX_HELD];
 static char row_cover_url[TIDAL_MAX_HELD][QOBUZART_URL_MAX];
 static cover_image_t row_images[TIDAL_MAX_HELD];
+// Transfer decoded network thumbnails across list rebuilds. Local paths may be
+// replaced in place, so only immutable remote cover URLs use this cache.
+static struct {
+	char url[QOBUZART_URL_MAX];
+	cover_image_t image;
+} recent_covers[12];
+static unsigned recent_cover_slot;
 static bool row_has_image[TIDAL_MAX_HELD];
 
 // This row already asked for its cover and did not get one: dead URL, image
@@ -968,6 +1047,16 @@ static void art_request_visible(void) {
 			art_show_row(row, decoded);
 			continue;
 		}
+		for (size_t j = 0; j < sizeof(recent_covers) / sizeof(recent_covers[0]); j++) {
+			if (recent_covers[j].image.pixels && !strcmp(row_cover_url[row], recent_covers[j].url)) {
+				row_images[row] = recent_covers[j].image;
+				recent_covers[j].image = (cover_image_t){0};
+				art_show_row(row, row);
+				break;
+			}
+		}
+		if (row_has_image[row])
+			continue;
 		bool queued = false;
 		for (int slot = 0; slot < QOBUZART_SLOTS && !queued; slot++) {
 			int pending_row = slot_owner[slot];
@@ -1012,6 +1101,13 @@ static void art_forget_rows(void) {
 	for (int row = 0; row < TIDAL_MAX_HELD; row++) {
 		row_thumbs[row] = NULL;
 		art_rows[row] = NULL;
+		if (row_images[row].pixels && !strncmp(row_cover_url[row], "https://", 8)) {
+			size_t j = recent_cover_slot++ % (sizeof(recent_covers) / sizeof(recent_covers[0]));
+			cover_free(&recent_covers[j].image);
+			recent_covers[j].image = row_images[row];
+			row_images[row] = (cover_image_t){0};
+			memcpy(recent_covers[j].url, row_cover_url[row], sizeof(recent_covers[j].url));
+		}
 		row_cover_url[row][0] = '\0';
 		row_has_image[row] = false;
 		row_art_failed[row] = false;
@@ -1046,6 +1142,8 @@ static void art_drop_pictures(void) {
 	}
 	// Detach all widgets before freeing any shared descriptors.
 	for (int row = 0; row < TIDAL_MAX_HELD; row++) cover_free(&row_images[row]);
+	for (size_t j = 0; j < sizeof(recent_covers) / sizeof(recent_covers[0]); j++)
+		cover_free(&recent_covers[j].image);
 }
 
 // Two hundred rows of 60x60 is 1.4 MB, held until the list is rebuilt, so the
@@ -1304,6 +1402,7 @@ static void track_activity_badge(const tidal_track_t *track, lv_obj_t *subtitle,
 }
 
 static void fill_list(int from) {
+	displayed_snapshot = 0;
 	if (from == 0) {
 		art_forget_rows();
 		album_badge_count = 0;
@@ -1574,8 +1673,9 @@ static void job_done_cb(void *user) {
 		break;
 
 	case JOB_SAVE_ACCOUNT_ALBUM:
-		if (lv_screen_active() == list_screen && list_kind == JOB_SAVED_ALBUMS) reload_current_list();
-		else toast_success("done");
+		patch_album(JOB_SAVED_ALBUMS, &changed_saved_album, saved_added);
+		if (list_kind != JOB_SAVED_ALBUMS)
+			toast_success("done");
 		break;
 
 	case JOB_LINK_KEPT_ALBUMS: {
@@ -1626,7 +1726,7 @@ static void job_done_cb(void *user) {
 		// A full last page probably means another one follows; a short one
 		// means the list really ended and nothing more is requested.
 		page_loading = false;
-		page_more = result_kind != JOB_SAVED_ALBUMS && (result_count - result_from == TIDAL_PAGE_LIMIT) && result_count < TIDAL_MAX_HELD;
+		page_more = restored_snapshot ? restored_more : result_count < TIDAL_MAX_HELD && (result_kind == JOB_SAVED_ALBUMS ? saved_cursor[0] != 0 : result_count - result_from == TIDAL_PAGE_LIMIT);
 		list_nav_commit();
 		cache_save_current();
 		if (lv_screen_active() != list_screen && result_from == 0) {
@@ -2326,11 +2426,18 @@ static void *prefetch_main(void *arg) {
 static tidal_login_t login;
 static tidal_login_state_t login_result;
 
-static int load_saved_albums(tidal_album_t *albums, int max) {
+static int load_saved_albums(tidal_album_t *albums, int offset, int max, char cursor[512]) {
+	if (!offset)
+		cursor[0] = 0;
 	bool online = wifi_is_connected() && tidal_logged_in();
-	int remote = online ? tidal_saved_albums(albums, max) : 0;
-	if (remote < 0) return -1;
-	int count = remote;
+	if (offset && !online)
+		return -1;
+	int got_remote = online ? tidal_saved_album_page(albums + offset, max - offset, cursor) : 0;
+	if (got_remote < 0)
+		return -1;
+	int remote = offset + got_remote, count = remote;
+	if (*cursor)
+		return got_remote;
 	const char *root = tidal_card_root();
 	if (root && *root && remote < max) {
 		int got = tidalsaved_list(root, 0, albums + remote, max - remote);
@@ -2343,7 +2450,7 @@ static int load_saved_albums(tidal_album_t *albums, int max) {
 			if (!present) albums[count++] = albums[j];
 		}
 	}
-	return count || online ? count : -1;
+	return count || online ? count - offset : -1;
 }
 
 static int link_album_page(const tidal_album_t *albums, int count, tidal_track_t *tracks) {
@@ -2469,6 +2576,8 @@ static void *worker_main(void *arg) {
 		}
 
 		job_t job = pending;
+		list_cache_t copy = queued_snapshot;
+		queued_snapshot = (list_cache_t){0};
 		unsigned serial = job_serial;
 		have_pending = false;
 		worker_writes_results = !job.background;
@@ -2524,6 +2633,33 @@ static void *worker_main(void *arg) {
 		}
 
 		int n = 0;
+		restored_snapshot = false;
+		local_only_snapshot = false;
+		if (copy.rows) {
+			char scope[96];
+			tidal_collection_scope(scope, sizeof(scope));
+			if (!strcmp(scope, copy.scope)) {
+				n = copy.count;
+				memcpy(result_albums, copy.rows, n * sizeof(tidal_album_t));
+				restored_snapshot = true;
+				restored_more = copy.more;
+				local_only_snapshot = copy.local_only;
+				strcpy(saved_cursor, copy.cursor);
+			}
+			free(copy.rows);
+		}
+		if (!restored_snapshot && album_collection(job.kind) && !off) {
+			char scope[96];
+			tidal_collection_scope(scope, sizeof(scope));
+			tidal_album_t *snapshot = malloc(sizeof(result_albums));
+			n = snapshot ? tidalsaved_snapshot_load(tidal_card_root(), scope, disk_list(job.kind), snapshot, TIDAL_MAX_HELD, &restored_more, saved_cursor) : -1;
+			restored_snapshot = n >= 0;
+			if (restored_snapshot)
+				memcpy(result_albums, snapshot, n * sizeof(*snapshot));
+			free(snapshot);
+			if (!restored_snapshot)
+				n = 0;
+		}
 		switch (job.kind) {
 		case JOB_LOGIN_BEGIN:
 			memset(&login, 0, sizeof(login));
@@ -2575,15 +2711,34 @@ static void *worker_main(void *arg) {
 			snprintf(result_title, sizeof(result_title), "%s", tr("favourite_tracks"));
 			break;
 		case JOB_FAV_ALBUMS:
-			n = tidal_favorite_albums(off, result_albums + off, want);
+			if (!restored_snapshot)
+				n = tidal_favorite_albums(off, result_albums + off, want);
 			snprintf(result_title, sizeof(result_title), "%s", tr("favourite_albums"));
 			break;
 		case JOB_SAVED_ALBUMS: {
+			if (restored_snapshot) {
+				snprintf(result_title, sizeof(result_title), "%s", tr("tidal_saved_for_later"));
+				break;
+			}
 			tidal_album_t *albums = calloc(TIDAL_MAX_HELD, sizeof(*albums));
 			if (!albums) { snprintf(result_error, sizeof(result_error), "%s", tr("tidal_saved_failed")); break; }
-			n = load_saved_albums(albums, TIDAL_MAX_HELD);
-			if (n >= 0) memcpy(result_albums, albums, (size_t)n * sizeof(*albums));
-			else {
+			if (off)
+				memcpy(albums, result_albums, off * sizeof(*albums));
+			char cursor[512];
+			snprintf(cursor, sizeof(cursor), "%s", off ? saved_cursor : "");
+			n = load_saved_albums(albums, off, TIDAL_MAX_HELD, cursor);
+			if (n < 0 && !off) {
+				int local = tidalsaved_list(tidal_card_root(), 0, albums, TIDAL_MAX_HELD);
+				if (local > 0) {
+					n = local;
+					local_only_snapshot = true;
+					cursor[0] = 0;
+				}
+			}
+			if (n >= 0) {
+				memcpy(result_albums + off, albums + off, (size_t)n * sizeof(*albums));
+				strcpy(saved_cursor, cursor);
+			} else {
 				const char *error = !wifi_is_connected() ? tr("enable_wi_fi_first") :
 					!tidal_logged_in() ? tr("tidal_sign_in_to_tidal") : tidal_last_error();
 				snprintf(result_error, sizeof(result_error), "%s", *error ? error : tr("tidal_saved_failed"));
@@ -2594,6 +2749,8 @@ static void *worker_main(void *arg) {
 			break;
 		}
 		case JOB_SAVE_ACCOUNT_ALBUM:
+			changed_saved_album = job.album_hint;
+			saved_added = job.id != 0;
 			if (!tidal_saved_album_set(job.id_text, job.id != 0)) {
 				snprintf(result_error, sizeof(result_error), "%s", tidal_last_error());
 			} else {
@@ -2752,7 +2909,10 @@ static void *worker_main(void *arg) {
 				result_count = kept_count;
 				snprintf(result_title, sizeof(result_title), "%s", kept_title);
 			} else {
-				if (can_link_album_list(job.kind)) mark_album_folders(result_albums + off, n);
+				if (album_collection(job.kind))
+					tidalcache_kept_album_counts(NULL, NULL, 0);
+				if (!restored_snapshot && can_link_album_list(job.kind))
+					mark_album_folders(result_albums + off, n);
 				result_from = off;
 				result_count = off + n;
 				result_kept_album = job.kind == JOB_KEPT_TRACKS && job.id == 2;
@@ -2884,14 +3044,72 @@ static void cache_save_current(void) {
 	memcpy(rows, cache_result_rows(list_kind), size * result_count);
 	list_cache_t *entry = cache_find(&current_list_job);
 	if (!entry) {
-		entry = &list_cache[0];
-		for (int i = 1; i < TIDAL_LIST_CACHE_SLOTS; i++) {
+		int first = album_collection(list_kind) ? disk_list(list_kind) - 1 : 2;
+		entry = &list_cache[first];
+		for (int i = album_collection(list_kind) ? TIDAL_LIST_CACHE_SLOTS : first + 1; i < TIDAL_LIST_CACHE_SLOTS; i++) {
 			if (list_cache[i].touched < entry->touched) entry = &list_cache[i];
 		}
 	}
 	free(entry->rows);
 	*entry = (list_cache_t){.job = current_list_job, .rows = rows, .count = result_count,
 		.more = page_more, .touched = ++cache_clock};
+	displayed_snapshot = entry->touched;
+	tidal_collection_scope(entry->scope, sizeof(entry->scope));
+	entry->local_only = local_only_snapshot || (list_kind == JOB_SAVED_ALBUMS && !wifi_is_connected() && !restored_snapshot);
+	if (list_kind == JOB_SAVED_ALBUMS)
+		strcpy(entry->cursor, saved_cursor);
+	if (album_collection(list_kind) && !local_only_snapshot && !restored_snapshot && (list_kind != JOB_SAVED_ALBUMS || wifi_is_connected())) {
+		char scope[96];
+		tidal_collection_scope(scope, sizeof(scope));
+		tidalsaved_snapshot_store(tidal_card_root(), scope, disk_list(list_kind), rows, result_count, page_more, entry->cursor);
+	}
+}
+
+static void patch_album(job_kind_t kind, const tidal_album_t *album, bool add) {
+	job_t key = {.kind = kind};
+	list_cache_t *entry = cache_find(&key);
+	if (!entry) {
+		cache_invalidate(kind);
+		return;
+	}
+	discard_background_refresh();
+	tidal_album_t changed = *album, *rows = entry->rows;
+	int i = 0;
+	while (i < entry->count && strcmp(rows[i].id_text, changed.id_text))
+		i++;
+	if (i < entry->count) {
+		memmove(rows + i, rows + i + 1, (entry->count - i - 1) * sizeof(*rows));
+		entry->count--;
+	}
+	if (add) {
+		if (entry->count == TIDAL_MAX_HELD)
+			entry->count--;
+		rows = realloc(entry->rows, (entry->count + 1) * sizeof(*rows));
+		if (!rows) {
+			cache_invalidate(kind);
+			return;
+		}
+		entry->rows = rows;
+		memmove(rows + 1, rows, entry->count++ * sizeof(*rows));
+		if (kind == JOB_SAVED_ALBUMS)
+			changed.saved_on_account = true;
+		rows[0] = changed;
+	}
+	entry->touched = ++cache_clock;
+	if (!entry->local_only)
+		tidalsaved_snapshot_store(tidal_card_root(), entry->scope, disk_list(kind), rows, entry->count, entry->more, entry->cursor);
+	pthread_mutex_lock(&job_lock);
+	bool busy = worker_writes_results || have_pending;
+	pthread_mutex_unlock(&job_lock);
+	if (!busy && list_kind == kind && lv_screen_active() == list_screen) {
+		memcpy(result_albums, rows, entry->count * sizeof(*rows));
+		result_kind = kind;
+		result_count = entry->count;
+		page_more = false;
+		fill_list(0);
+		page_more = entry->more;
+		displayed_snapshot = entry->touched;
+	}
 }
 
 static bool show_cached_list(const job_t *job) {
@@ -2903,8 +3121,10 @@ static bool show_cached_list(const job_t *job) {
 	pthread_mutex_unlock(&job_lock);
 	if (occupied) return false;
 	discard_background_refresh();
-	bool refresh = wifi_is_connected();
+	bool refresh = !album_collection(job->kind) && wifi_is_connected();
 	result_kind = job->kind;
+	if (job->kind == JOB_SAVED_ALBUMS)
+		strcpy(saved_cursor, entry->cursor);
 	result_count = entry->count;
 	result_from = 0;
 	result_kept_album = false;
@@ -2915,8 +3135,9 @@ static bool show_cached_list(const job_t *job) {
 	memcpy(cache_result_rows(job->kind), entry->rows, cache_row_size(job->kind) * entry->count);
 	page_more = false; // Do not append a page while replacing the visible snapshot.
 	page_loading = false;
-	entry->touched = ++cache_clock;
-	fill_list(0);
+	if (displayed_snapshot != entry->touched)
+		fill_list(0);
+	entry->touched = displayed_snapshot = ++cache_clock;
 	page_more = entry->more;
 	list_nav_commit();
 	if (lv_screen_active() != list_screen) switch_screen(list_screen);
@@ -2935,6 +3156,7 @@ typedef struct {
 	unsigned serial;
 	int count;
 	int limit;
+	char cursor[512];
 	void *rows;
 } background_result_t;
 
@@ -2951,7 +3173,7 @@ static void apply_background_list(void *user) {
 		size_t bytes = cache_row_size(result->job.kind) * result->count;
 		void *rows = cache_result_rows(result->job.kind);
 		bool same_prefix = result_count >= result->count && !memcmp(rows, result->rows, bytes);
-		if (!same_prefix || (result_count != result->count && result->count < result->limit)) {
+		if (!same_prefix || (result->job.kind == JOB_SAVED_ALBUMS && strcmp(result->cursor, saved_cursor)) || (result_count != result->count && (album_collection(result->job.kind) || result->count < result->limit)) || (album_collection(result->job.kind) && local_only_snapshot)) {
 			int scroll = lv_obj_get_scroll_y(list_container);
 			memcpy(rows, result->rows, bytes);
 			result_count = result->count;
@@ -2960,7 +3182,11 @@ static void apply_background_list(void *user) {
 			page_more = false;
 			page_loading = false;
 			fill_list(0);
-			page_more = result->count == result->limit && result->limit < TIDAL_MAX_HELD;
+			restored_snapshot = false;
+			local_only_snapshot = false;
+			if (result->job.kind == JOB_SAVED_ALBUMS)
+				strcpy(saved_cursor, result->cursor);
+			page_more = result->job.kind == JOB_SAVED_ALBUMS ? saved_cursor[0] != 0 : result->count == result->limit && result->limit < TIDAL_MAX_HELD;
 			lv_obj_scroll_to_y(list_container, scroll, LV_ANIM_OFF);
 			cache_save_current();
 		}
@@ -2992,11 +3218,14 @@ static void background_list(const job_t *job, unsigned serial) {
 			break;
 		case JOB_PLAYLIST_TRACKS: result->count = tidal_playlist_tracks(job->id_text, 0, result->rows, result->limit); break;
 		case JOB_SAVED_ALBUMS:
-			if (wifi_is_connected() && tidal_logged_in()) result->count = load_saved_albums(result->rows, result->limit);
+			if (wifi_is_connected() && tidal_logged_in())
+				result->count = load_saved_albums(result->rows, 0, result->limit, result->cursor);
 			break;
 		default: break;
 		}
 	}
+	if (album_collection(job->kind))
+		tidalcache_kept_album_counts(NULL, NULL, 0);
 	if (can_link_album_list(job->kind)) mark_album_folders(result->rows, result->count);
 	if (!gui_post(apply_background_list, result)) {
 		free(result->rows);
@@ -3079,7 +3308,7 @@ static void maybe_load_more(void) {
 	if (play_starting || page_loading || grouping_rows || !page_more || !lv_obj_is_hidden(refresh_spinner)) {
 		return;
 	}
-	if (lv_screen_active() != list_screen || !have_current_list || !job_is_list(current_list_job.kind)) {
+	if ((album_collection(list_kind) && !wifi_is_connected()) || lv_screen_active() != list_screen || !have_current_list || !job_is_list(current_list_job.kind)) {
 		return;
 	}
 	// A sideways drag (back, or pulling in the player) moves this list too:
@@ -3915,6 +4144,8 @@ static void rebuild_home(void) {
 	// in" row could only fail. The notice says what is actually missing.
 	if (!wifi_is_connected()) {
 		update_corner_buttons();
+		if (tidal_logged_in())
+			settingsrow_add(home_container, "favourite_albums", NULL, simple_job_cb, (void *)(intptr_t)JOB_FAV_ALBUMS);
 		// The same notice as the Wi-Fi transfer page: centred message, with a
 		// "Wi-Fi settings" row below that leads where it is fixed.
 		lv_obj_t *note = lv_label_create(home_container);
@@ -3972,7 +4203,23 @@ static void home_loaded_cb(lv_event_t *e) {
 	// On the device the card may have changed; the simulator keeps its fixture root.
 	tidalcache_set_root(storage_sd_root());
 #endif
-	qobuzart_set_root(tidal_card_root());
+	const char *root = tidal_card_root();
+	static dev_t device;
+	static ino_t inode;
+	struct stat st = {0};
+	if (!root || stat(root, &st))
+		memset(&st, 0, sizeof(st));
+	if (st.st_dev != device || st.st_ino != inode) {
+		device = st.st_dev;
+		inode = st.st_ino;
+		tidalcache_reset_album_counts();
+		for (int i = 0; i < TIDAL_LIST_CACHE_SLOTS; i++) {
+			free(list_cache[i].rows);
+			list_cache[i] = (list_cache_t){0};
+		}
+		displayed_snapshot = 0;
+	}
+	qobuzart_set_root(root);
 
 	// Every showcase is tried again: the one that did not answer last time may
 	// well have been a one-second disconnection.
@@ -4049,15 +4296,31 @@ static void toggle_download_groups(void *user) {
 	art_request_visible();
 }
 
+static void refresh_album_collection(void *user) {
+	(void)user;
+	if (!wifi_is_connected() || !tidal_logged_in()) {
+		gui_notify_popup("enable_wi_fi_first");
+		return;
+	}
+	tidalcache_reset_album_counts();
+	job_t request = current_list_job;
+	request.offset = 0;
+	request.background = true;
+	lv_obj_set_hidden(refresh_spinner, false);
+	start_worker();
+	submit(&request);
+}
+
 static void list_album_menu_cb(lv_event_t *e) {
 	if (switcher_back_drag_active() || player_sheet_drag_active()) return;
 	discard_background_refresh();
 	if (list_kind == JOB_FAV_ALBUMS || list_kind == JOB_SAVED_ALBUMS) {
-		popover_item_t items[3] = {{.label = "tidal_link_local_album", .action = link_local_albums}};
+		popover_item_t items[4] = {{.label = "tidal_link_local_album", .action = link_local_albums}};
 		int count = 1;
 		if (list_kind == JOB_FAV_ALBUMS) items[count++] = (popover_item_t){.label = "tidal_group_downloads",
 			.action = toggle_download_groups, .checked = group_favourite_downloads};
 		items[count++] = (popover_item_t){.label = "tidal_download_all_albums", .action = download_all_albums};
+		items[count++] = (popover_item_t){.label = "tidal_album_refresh", .action = refresh_album_collection};
 		popover_show(lv_event_get_current_target(e), items, count);
 	} else if (can_link_album_list(list_kind)) {
 		const popover_item_t item = {.label = "tidal_link_local_album", .action = link_local_albums};

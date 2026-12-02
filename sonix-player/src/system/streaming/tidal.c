@@ -387,6 +387,13 @@ void tidal_logout(void) {
 // to fail, because it reads as "no results".
 static const char *country(void) { return country_code[0] ? country_code : "US"; }
 
+void tidal_collection_scope(char *out, size_t size) {
+	if (tidal_logged_in() && user_id[0])
+		snprintf(out, size, "%s:%s", user_id, country());
+	else if (size)
+		out[0] = 0;
+}
+
 // The client version this player claims to be.
 //
 // Not documented as mandatory, and currently is not. Sent anyway because it is
@@ -1703,11 +1710,17 @@ static int saved_related(const json_doc_t *doc, int included, int album, const c
 	return json_obj_str(doc, link, "id", id, sizeof(id)) ? included_resource(doc, included, type, id) : -1;
 }
 
-static int walk_saved_albums(tidal_album_t *out, int max, bool (*visit)(const char *, void *), void *user) {
+static int walk_saved_albums(tidal_album_t *out, int max, bool (*visit)(const char *, void *), void *user, char *continuation) {
 	const char query[] = "?include=items,items.albums:artists,items.albums:coverArt";
 	const char cursor_param[] = "page[cursor]=";
 	char url[1200];
 	char cursor[512] = "";
+	const char allowed[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~%+=/";
+	if (continuation) {
+		if (strspn(continuation, allowed) != strlen(continuation))
+			return -1;
+		snprintf(cursor, sizeof(cursor), "%s", continuation);
+	}
 	int count = 0;
 	for (int page = 0; page < 64; page++) {
 		snprintf(url, sizeof(url), "%s" SAVED_ITEMS_PATH "%s%s%s", collection_url, query, cursor[0] ? "&page%5Bcursor%5D=" : "", cursor);
@@ -1748,7 +1761,11 @@ static int walk_saved_albums(tidal_album_t *out, int max, bool (*visit)(const ch
 		char next[1200];
 		bool more = json_obj_str(&doc, json_get(&doc, root, "links"), "next", next, sizeof(next)) && next[0];
 		api_done(body, &doc);
-		if (!more || (!visit && count == max)) return count;
+		if (!more || (!visit && count == max)) {
+			if (continuation)
+				continuation[0] = 0;
+			return count;
+		}
 		// Only reuse the opaque cursor, never a server-provided host or path.
 		char *value = strstr(next, cursor_param);
 		if (value) value += sizeof(cursor_param) - 1;
@@ -1757,20 +1774,24 @@ static int walk_saved_albums(tidal_album_t *out, int max, bool (*visit)(const ch
 		if (!value) break;
 		size_t len = strcspn(value, "&#");
 		if (!len || len >= sizeof(cursor) || (strlen(cursor) == len && !strncmp(cursor, value, len))) break;
-		if (strspn(value, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~%+=/") < len) break;
+		if (strspn(value, allowed) < len)
+			break;
 		snprintf(cursor, sizeof(cursor), "%.*s", (int)len, value);
+		// Stop once the first viewport can scroll, even when many more pages exist.
+		if (continuation && count >= 8) {
+			strcpy(continuation, cursor);
+			return count;
+		}
 	}
 	set_error("%s", tr("tidal_unreadable_tidal_reply"));
 	return -1;
 }
 
-int tidal_saved_albums(tidal_album_t *out, int max) {
-	return out && max > 0 ? walk_saved_albums(out, max, NULL, NULL) : -1;
-}
+int tidal_saved_album_page(tidal_album_t *out, int max, char cursor[512]) { return out && max > 0 && cursor ? walk_saved_albums(out, max, NULL, NULL, cursor) : -1; }
 
-bool tidal_saved_album_visit(bool (*visit)(const char *, void *), void *user) {
-	return visit && walk_saved_albums(NULL, 0, visit, user) == 0;
-}
+int tidal_saved_albums(tidal_album_t *out, int max) { return out && max > 0 ? walk_saved_albums(out, max, NULL, NULL, NULL) : -1; }
+
+bool tidal_saved_album_visit(bool (*visit)(const char *, void *), void *user) { return visit && walk_saved_albums(NULL, 0, visit, user, NULL) == 0; }
 
 bool tidal_saved_album_set(const char *id, bool saved) {
 	if (!saved_album_id(id)) {
