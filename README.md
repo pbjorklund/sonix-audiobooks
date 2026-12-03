@@ -16,6 +16,25 @@ syncs when Wi-Fi is back.
 
 Start with the [development guide](docs/DEVELOPMENT.md) for setup, host and target checks, original-R1 firmware packaging, ADB setup, SD installation and recovery, and cutting a release. For the standalone fork's R1 builds, use that guide's Sonix-runtime overlay rather than the stock-input packer described below.
 
+## Screenshots from the original HiBy R1
+
+Captured on firmware `1.3.1.26`. Open any screenshot to view it at full size.
+
+**Home and More**
+
+<a href="docs/screenshots/r1-v1.3.1.26/home-shortcuts.png"><img src="docs/screenshots/r1-v1.3.1.26/home-shortcuts.png" width="180" alt="Home with Audiobookshelf and TIDAL shortcuts"></a>
+<a href="docs/screenshots/r1-v1.3.1.26/more-menu.png"><img src="docs/screenshots/r1-v1.3.1.26/more-menu.png" width="180" alt="More menu with Wireless and local Audiobooks"></a>
+
+**Audiobookshelf and TIDAL**
+
+<a href="docs/screenshots/r1-v1.3.1.26/audiobookshelf-menu.png"><img src="docs/screenshots/r1-v1.3.1.26/audiobookshelf-menu.png" width="180" alt="Audiobookshelf menu with separate book and podcast downloads"></a>
+<a href="docs/screenshots/r1-v1.3.1.26/tidal-menu.png"><img src="docs/screenshots/r1-v1.3.1.26/tidal-menu.png" width="180" alt="TIDAL menu with Downloads, Saved for later, and Favourite albums"></a>
+
+**Control Center and sleep timer**
+
+<a href="docs/screenshots/r1-v1.3.1.26/control-center-tiles.png"><img src="docs/screenshots/r1-v1.3.1.26/control-center-tiles.png" width="180" alt="Control Center tiles with single-ear audio and the sleep timer"></a>
+<a href="docs/screenshots/r1-v1.3.1.26/sleep-timer-controls.png"><img src="docs/screenshots/r1-v1.3.1.26/sleep-timer-controls.png" width="180" alt="Sleep timer with 15, 30, and 60 minute presets and a daily schedule toggle"></a>
+
 ## Release 0.6.1
 Introduces the **Hat Blue** visual redesign: an iOS-inspired dark theme featuring a royal-blue `#135EDB` accent (matching the boot-screen gnome's knitted hat) on near-black `#08090C` screens with `#191B21` cards. Menu tiles are now flat with 22px rounded corners, and 37 menu icons have been restyled as layered blue-gradient artwork.
 
