@@ -2,15 +2,15 @@
 
 An audiobook-focused fork of [Sonix Player](https://github.com/Tartarus6/sonix-player)
 for the original **HiBy R1**, written on LVGL. It keeps Sonix Player's complete
-music, audiobook and hardware experience and adds Audiobookshelf integration:
-browse a server library, download or link books, and listen offline with
-progress that syncs by itself once Wi-Fi is back.
+music, audiobook and hardware experience and adds offline listening for
+Audiobookshelf books and podcasts and TIDAL music. Audiobookshelf progress
+syncs when Wi-Fi is back.
 
 > **Compatibility:** the public Sonix Audiobooks release currently supports
 > the original HiBy R1 only. Do not install it on an R1 MIDI, R3 Pro II, or
-> another HiBy player. This fork tracks upstream closely; most of what it can
-> do is upstream's own and is in **[FEATURES.md](FEATURES.md)**. What the fork
-> adds is described in **[AUDIOBOOK_EDITION.md](AUDIOBOOK_EDITION.md)**.
+> another HiBy player. See [FEATURES.md](FEATURES.md) for inherited player
+> features, [AUDIOBOOK_EDITION.md](AUDIOBOOK_EDITION.md) for the audiobook
+> foundation, and [CHANGELOG.md](CHANGELOG.md) for this fork's changes.
 
 ## Working on this repository
 
@@ -26,7 +26,7 @@ Introduces the **Hat Blue** visual redesign: an iOS-inspired dark theme featurin
 ## Quick Start (Installation)
 
 
-1. **Download** `r1.upt` from the **[latest release](https://github.com/yetisoldier/sonix-audiobooks/releases/latest)**.
+1. **Download** `r1.upt` from the **[latest release of this fork](https://github.com/pbjorklund/sonix-audiobooks/releases/latest)**.
 2. **Battery Check**: Charge the player **above 30%**.
 3. **Backup**: Keep a copy of the official HiBy R1 firmware for recovery.
 4. **Transfer**: Copy the `.upt` file to the **root of the microSD card**.
