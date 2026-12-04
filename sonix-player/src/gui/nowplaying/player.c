@@ -26,9 +26,12 @@
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/toast.h"
 #include "src/gui/shell/topbar.h"
+#include "src/gui/streaming/audiobookshelfpage.h"
 #include "src/system/device/power.h"
 #include "src/system/playback/sleeptimer.h"
 #include "src/system/gearboy/gearboy.h"
+#include "src/system/audio/usbdac.h"
+#include "src/system/audio/metronome.h"
 #include "src/system/streaming/radio.h"
 #include "src/system/audio/audio.h"
 #include "src/system/audio/readahead.h"
@@ -49,6 +52,8 @@
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/podcastsubs.h"
 #include "src/system/streaming/podcaststate.h"
+#include "src/system/streaming/abs_episode_stream.h"
+#include "src/system/streaming/abs_cover.h"
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/qobuzsync.h"
 #include "src/system/streaming/tidalcache.h"
@@ -98,7 +103,6 @@ static lv_timer_t *progress_slider_timer;
 // Runs only while a sleep timer is counting, which is the only time there is
 // anything to ask. Paused otherwise, so an option nobody switched on does not
 // wake the main loop once a second all night.
-static lv_timer_t *sleep_timer;
 
 // Where playback was when the poll last asked, and when that was. The tick is
 // lv_tick_get()'s, which is the same clock the timer is driven by.
@@ -204,7 +208,7 @@ static lv_obj_t *more_btn_obj;
 static lv_obj_t *more_btn_icon; // ellipsis on a track, chapters on a book
 static lv_obj_t *repeat_btn_obj;
 static lv_obj_t *speed_btn_obj;	 // stands in the repeat button's place on a book
-static lv_obj_t *speed_btn_icon;
+static lv_obj_t *speed_btn_label;
 static lv_obj_t *below_slider_obj; // the two clocks under the bar
 // How far the four source marks keep from the corner of the artwork they
 // share. One number, because they replace each other in that corner and a
@@ -672,35 +676,24 @@ static void audiobook_seek_by(double delta, const device_state_t *state) {
 // Called both optimistically (right after a button press, before the audio
 // thread has caught up) and from update_progress() every poll, which is what
 // keeps the UI from going stale if the track stops on its own.
-// Which sleep timer, if any, owns what is playing.
-//
-// Books and podcasts have their own because they are listened to differently: a
-// stretch that is right for falling asleep to music is not the one somebody
-// chose for a chapter, and a podcast timer set at bedtime should not be counting
-// down over an album the next morning. Everything else the transport plays --
-// the card, Tidal, Qobuz -- is one thing and gets one timer.
-//
-// Three sources are none of them, and for the same reason: they do not go
-// through the player's transport at all. The radio, the Game Boy and the
-// Bluetooth receiver push their sound out through the external path, and there
-// is no pause to give them -- stopping a station is a disconnection, stopping
-// the emulator is stopping the game, and stopping the receiver is silence in a
-// room where somebody else's phone is still playing. Only the radio ever
-// reports playing here; the other two are written down so that it stays true if
-// they ever start to.
-static sleeptimer_kind_t sleeptimer_kind_playing(void) {
-	if (radio_is_active() || gearboy_running() || btreceiver_is_active()) {
-		return SLEEPTIMER_COUNT;
+enum { SLEEP_STOPPED, SLEEP_PLAYER, SLEEP_RADIO, SLEEP_BT, SLEEP_AIRPLAY, SLEEP_USB, SLEEP_GAME, SLEEP_METRONOME };
+
+static int sleep_source(audio_status_t status) {
+	if (radio_is_active()) return radio_is_playing() ? SLEEP_RADIO : SLEEP_STOPPED;
+	if (gearboy_running()) return gearboy_paused() ? SLEEP_STOPPED : SLEEP_GAME;
+	if (btreceiver_is_active()) return btreceiver_is_streaming() ? SLEEP_BT : SLEEP_STOPPED;
+	if (usbdac_is_active()) {
+		usbdac_state_t usb;
+		usbdac_get_state(&usb);
+		return usb.streaming ? SLEEP_USB : SLEEP_STOPPED;
 	}
-	if (audiobook_is_playing()) {
-		return SLEEPTIMER_AUDIOBOOK;
+	if (airplay_get_enabled()) {
+		airplay_state_t air;
+		airplay_get_state(&air);
+		if (air.playing) return SLEEP_AIRPLAY;
 	}
-	char path[512];
-	audio_get_current_file(path, sizeof(path));
-	if (podcastcache_is_episode(path)) {
-		return SLEEPTIMER_PODCAST;
-	}
-	return SLEEPTIMER_MUSIC;
+	if (metronome_running()) return SLEEP_METRONOME;
+	return status == AUDIO_STATUS_PLAYING ? SLEEP_PLAYER : SLEEP_STOPPED;
 }
 
 static void apply_playback_status(audio_status_t status) {
@@ -745,19 +738,8 @@ static void apply_playback_status(audio_status_t status) {
 	// wait for its own five-second poll.
 	topbar_refresh_playback();
 
-	// Every route into and out of playing comes through here -- the button, the
-	// side keys, the end of a track, a remote, the poll putting the screen back
-	// in step with the engine -- so it is the one place the sleep timers can be
-	// told without being told twice. It is also the one place that knows what
-	// is playing well enough to say which of the three it belongs to.
-	sleeptimer_note_playing(playing ? sleeptimer_kind_playing() : SLEEPTIMER_COUNT);
-	if (sleep_timer) {
-		if (sleeptimer_any_running()) {
-			lv_timer_resume(sleep_timer);
-		} else {
-			lv_timer_pause(sleep_timer);
-		}
-	}
+	// Capture short pause/play transitions even when both fall between ticks.
+	if (sleeptimer_armed()) sleeptimer_note_playing(sleep_source(status));
 }
 
 // "3/24": which track of the queue is playing.
@@ -1118,8 +1100,6 @@ static lv_color_t alt_ink(void) {
 	return luma_of(s.red, s.green, s.blue) > 140 ? lv_color_hex(0x1A1A1A) : lv_color_white();
 }
 
-static void lyrics_repaint_lit(void);
-
 // The two glyphs that wear the accent, repainted whenever the accent of the
 // moment can have moved: the play/pause disc and the repeat/shuffle mode.
 static void paint_transport_tint(void) {
@@ -1136,7 +1116,6 @@ static void paint_transport_tint(void) {
 		lv_obj_set_style_bg_color(progress_slider, chrome_accent(), LV_PART_INDICATOR);
 		lv_obj_set_style_bg_color(progress_slider, chrome_accent(), LV_PART_KNOB);
 	}
-	lyrics_repaint_lit(); // the sung line wears it too
 }
 
 // Hides the artist's pill when there is no artist. An empty pill is a blank
@@ -1220,7 +1199,7 @@ static void paint_alt_tint(void) {
 // arrangement adds means anything to one. A shape drawn across nine hours of
 // speech is a flat stripe, and the nine hours would have to be decoded to find
 // that out.
-static bool playing_local_file(const device_state_t *state) {
+static bool playing_music_file(const device_state_t *state, bool include_tidal) {
 	if (state->live || !state->current_file[0] || audiobook_is_playing()) {
 		return false;
 	}
@@ -1230,9 +1209,15 @@ static bool playing_local_file(const device_state_t *state) {
 		return false;
 	}
 	const char *f = state->current_file;
-	return !qobuzcache_owns(f) && !tidalcache_owns(f) && !podcastcache_is_episode(f) && !dlna_owns_path(f) &&
-		   !dlna_owns_playback();
+	return !qobuzcache_owns(f) && (include_tidal || !tidalcache_owns(f)) && !podcastcache_is_episode(f) &&
+		   !dlna_owns_path(f) && !dlna_owns_playback();
 }
+
+static bool playing_local_file(const device_state_t *state) { return playing_music_file(state, false); }
+
+// TIDAL plays through a local cache file, which can carry an .lrc just like
+// a kept download. It need not be fully downloaded to display the sidecar.
+static bool playing_lyrics_file(const device_state_t *state) { return playing_music_file(state, true); }
 
 // Puts the progress slider over the waveform, or back where it belongs.
 //
@@ -1452,6 +1437,7 @@ static void lyrics_fill(void) {
 	lv_obj_clean(lyrics_view);
 	lyrics_pad();
 	lyrics_lit = -1;
+	lyrics_tap_ms = -1;
 	lyrics_user_until = 0;
 	lyrics_centred = false;
 	lv_anim_delete(lyrics_view, lyrics_scroll_exec);
@@ -1514,11 +1500,10 @@ static void *lyrics_worker(void *arg) {
 	return NULL;
 }
 
-// Only a file on the card has words to show.
-static bool lyrics_available(void) {
+bool player_lyrics_available(void) {
 	device_state_t state;
 	device_state_get(&state);
-	return playing_local_file(&state);
+	return playing_lyrics_file(&state);
 }
 
 // The page is up, or on its way in or out under a finger.
@@ -1539,7 +1524,7 @@ static bool lyrics_has_words(void) { return lyrics_loaded && lyrics_cur.count > 
 // starts: the tags of a FLAC are read whole, pictures included, and that is
 // not the interface's to wait for. Asked again only when the file changes.
 static void lyrics_request(const device_state_t *state) {
-	if (!state->current_file[0] || !playing_local_file(state)) {
+	if (!playing_lyrics_file(state)) {
 		return;
 	}
 	if (strcmp(state->current_file, lyrics_path) == 0) {
@@ -1599,16 +1584,9 @@ static void lyrics_paint_line(int index, bool lit) {
 		return;
 	}
 	lv_obj_t *label = lv_obj_get_child(lyrics_view, index);
-	// Unlit, the line wears the column's colour (see lyrics_look()).
-	if (lit) {
-		lv_obj_set_style_text_color(label, chrome_accent(), 0);
-	} else {
-		lv_obj_remove_local_style_prop(label, LV_STYLE_TEXT_COLOR, 0);
-	}
+	// Keep the high-contrast foreground over both artwork and theme backgrounds.
 	lv_obj_set_style_text_opa(label, lit ? LV_OPA_COVER : LYRICS_DIM_OPA, 0);
 }
-
-static void lyrics_repaint_lit(void) { lyrics_paint_line(lyrics_lit, true); }
 
 // The line being sung, lit and held in the middle of the column. Once a
 // finger has scrolled the words, the column comes back to it a few seconds
@@ -1835,6 +1813,7 @@ static void lyrics_progress_apply(int32_t progress) {
 	}
 
 	int32_t away = -(int32_t)cover_box_w * progress / LYRICS_FULL;
+	lyrics_shift(tidal_badge, away); // leaves the lyrics search button unobstructed
 	if (layout_studio_now) {
 		lyrics_shift(studio_cover, away);
 		lyrics_shift(studio_empty, away);
@@ -1969,7 +1948,7 @@ static void lyrics_commit(bool on) {
 	lyrics_wanted = on;
 	device_state_t state;
 	device_state_get(&state);
-	lyrics_allowed = on && playing_local_file(&state);
+	lyrics_allowed = on && playing_lyrics_file(&state);
 	lyrics_now = lyrics_allowed && lyrics_has_words();
 	if (lyrics_now) {
 		lyrics_slide_to(LYRICS_FULL);
@@ -2132,7 +2111,7 @@ static void lyrics_enable_wifi_cb(void *user) {
 	(void)user;
 	device_state_t state;
 	device_state_get(&state);
-	if (!state.current_file[0] || !playing_local_file(&state)) {
+	if (!playing_lyrics_file(&state)) {
 		return;
 	}
 	snprintf(lyrics_wifi_path, sizeof(lyrics_wifi_path), "%s", state.current_file);
@@ -2180,7 +2159,7 @@ static void lyrics_search_run(void) {
 	}
 	device_state_t state;
 	device_state_get(&state);
-	if (!state.current_file[0] || !playing_local_file(&state)) {
+	if (!playing_lyrics_file(&state)) {
 		return;
 	}
 
@@ -2235,6 +2214,17 @@ static void lyrics_offer_download(void) {
 	confirm_show("lyrics_download_title", "lyrics_download_note", "lyrics_download", lyrics_download_cb, NULL);
 }
 
+void player_lyrics_open(void) {
+	if (!player_lyrics_available()) return;
+	if (!lyrics_loaded) {
+		toast_plain("loading");
+	} else if (!lyrics_has_words()) {
+		lyrics_offer_download();
+	} else {
+		lyrics_commit(true);
+	}
+}
+
 // The swipe that pulls the page in (on the sleeve, right to left) or pushes it
 // out (on the words, left to right). `opening` is the user data. Sideways
 // only: a movement that reads as vertical is the column being scrolled, and
@@ -2260,7 +2250,7 @@ static void lyrics_drag_cb(lv_event_t *e) {
 	}
 
 	if (code == LV_EVENT_PRESSED) {
-		tracking = opening ? !lyrics_now && lyrics_available() && lyrics_loaded : lyrics_now;
+		tracking = opening ? !lyrics_now && player_lyrics_available() && lyrics_loaded : lyrics_now;
 		asking = opening && !lyrics_has_words();
 		engaged = false;
 		lv_indev_get_point(indev, &start);
@@ -3024,7 +3014,7 @@ static void update_layout(const device_state_t *state) {
 	// Studio only wants a picture and a name, and takes whatever is playing:
 	// a file, a cached Qobuz or Tidal track, a podcast, a book, a station.
 	bool local = playing_local_file(state);
-	bool lyrics = lyrics_wanted && local;
+	bool lyrics = lyrics_wanted && playing_lyrics_file(state);
 	bool studio = layout_choice == PLAYER_LAYOUT_STUDIO;
 	bool wave = layout_choice == PLAYER_LAYOUT_ALTERNATIVE && local;
 	bool alt = wave;
@@ -3329,9 +3319,19 @@ static void refresh_cover(const char *filepath) {
 	if (!cover_img)
 		return;
 
+	abs_episode_manifest_t episode;
+	char art[sizeof(cover_shown_path)];
+	bool abs_episode = abs_episode_playback_identity(filepath, &episode);
+	if (abs_episode) {
+		// Never let a stream slot borrow a picture from .local or keep the
+		// previous track's picture while its own show art is resolved.
+		if ((!abs_episode_stream_owns(filepath) && abs_episode_local_cover(filepath, art, sizeof(art))) ||
+			abs_cover_cached(episode.server, episode.show, art, sizeof(art))) filepath = art;
+		else filepath = NULL;
+	}
 	snprintf(cover_shown_path, sizeof(cover_shown_path), "%s", filepath ? filepath : "");
 
-	if (cover_shown_id != 0 && current_cover.pixels && filepath && filepath[0]) {
+	if (!abs_episode && cover_shown_id != 0 && current_cover.pixels && filepath && filepath[0]) {
 		cover_id_state = COVER_ID_NEW_TRACK;
 		coverloader_request_player_id(filepath);
 		lv_timer_resume(progress_slider_timer);
@@ -3341,6 +3341,7 @@ static void refresh_cover(const char *filepath) {
 
 	cover_id_state = COVER_ID_IDLE;
 	cover_incoming_id = 0;
+	if (abs_episode) cover_shown_id = 0;
 	reload_cover(filepath);
 }
 
@@ -3590,6 +3591,7 @@ static void refresh_now_playing(void) {
 	update_fav_button();
 	update_format_label(&state);
 	update_qobuz_badge();
+	update_speed_button();
 
 	lyrics_request(&state);
 
@@ -3990,31 +3992,40 @@ static void update_format_label(const device_state_t *state) {
 	lv_label_set_text_fmt(format_label, "%d/%g %s", bits > 0 ? bits : 16, state->stream_sample_rate / 1000.0, name);
 }
 
-// The speed setting of what is playing: an episode has its own, apart from the
-// books'.
+// The playback engine already loaded the episode's show setting.
 static bool speed_is_podcast(void) { return podcast_mode && !audiobook_mode; }
 
 static int speed_current_permille(void) {
-	return speed_is_podcast() ? podcast_speed_permille() : audiobook_speed_permille();
+	return speed_is_podcast() ? (int)(audio_get_speed() * 1000.0 + 0.5) : audiobook_speed_permille();
 }
 
-// The gauge wears the accent colour whenever the book or episode is not at
-// normal speed, the way the repeat glyph it stands in for marks a mode that is
-// on.
+static char speed_menu_path[sizeof(((device_state_t *)0)->current_file)];
+
+// Show the selected rate without requiring the speed menu to be open.
 static void update_speed_button(void) {
-	if (!speed_btn_icon) {
+	if (!speed_btn_label) {
 		return;
 	}
-	bool normal = speed_current_permille() == AUDIOBOOK_SPEED_NORMAL;
-	lv_obj_set_style_image_recolor(speed_btn_icon, normal ? lv_color_make(100, 100, 100) : chrome_accent(), 0);
-	lv_obj_set_style_image_recolor_opa(speed_btn_icon, LV_OPA_COVER, 0);
+	int speed = speed_current_permille();
+	char text[24];
+	int fraction = speed % 1000;
+	if (fraction % 100)
+		snprintf(text, sizeof(text), "%d.%02dx", speed / 1000, fraction / 10);
+	else
+		snprintf(text, sizeof(text), "%d.%dx", speed / 1000, fraction / 100);
+	if (strcmp(lv_label_get_text(speed_btn_label), text) != 0)
+		lv_label_set_text(speed_btn_label, text);
+	lv_obj_set_style_text_color(speed_btn_label, speed == AUDIOBOOK_SPEED_NORMAL ?
+		lv_color_make(180, 180, 180) : chrome_accent(), 0);
 }
 
 static void speed_pick(void *user) {
+	device_state_t state;
+	device_state_get(&state);
+	if (!state.current_file[0] || strcmp(state.current_file, speed_menu_path) != 0) return;
 	int permille = (int)(intptr_t)user;
 	if (speed_is_podcast()) {
-		podcast_set_speed_permille(permille);
-		permille = podcast_speed_permille();
+		if (!podcast_remember_speed(state.current_file, permille)) toast_error("podcast_speed_not_saved");
 	} else {
 		audiobook_set_speed_permille(permille);
 		permille = audiobook_speed_permille();
@@ -4030,6 +4041,10 @@ static void speed_btn_event_cb(lv_event_t *e) {
 	static const int CHOICES[] = {500, 750, 1000, 1250, 1500, 1750, 2000};
 	static const char *const LABELS[] = {"0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "1.75x", "2.0x"};
 	enum { CHOICE_COUNT = sizeof(CHOICES) / sizeof(CHOICES[0]) };
+
+	device_state_t state;
+	device_state_get(&state);
+	snprintf(speed_menu_path, sizeof(speed_menu_path), "%s", state.current_file);
 
 	// Zeroed, not just filled field by field: popover_item_t also has
 	// `checked`, and stack garbage in it puts a tick on a random entry -- along
@@ -4109,6 +4124,22 @@ static void handle_track_finished(void) {
 	// for, which is what makes this the cheaper half of the audiobook's version.
 	char path[512];
 	audio_get_current_file(path, sizeof(path));
+	abs_episode_manifest_t episode;
+	if (abs_episode_playback_identity(path, &episode)) {
+		device_state_t state;
+		device_state_get(&state);
+		double duration = episode.duration > 0 ? episode.duration : state.progress_total_secs;
+		bool full = !abs_episode_stream_owns(path) || abs_episode_stream_complete(path) || abs_episode_playback_switched(path);
+		if (full && duration > 0) {
+			if (abs_episode_playback_note(path, duration, duration, true, true))
+				audiobookshelfpage_episode_finished(&episode);
+		} else {
+			abs_episode_playback_note(path, state.progress_current_secs, duration, true, false);
+			gui_notify_popup("audiobookshelf_request_failed");
+		}
+		refresh_now_playing();
+		return;
+	}
 	if (podcast_stop_at_episode_end() && podcastcache_is_episode(path)) {
 		fprintf(stderr, "player: end of the episode; not starting the next\n");
 		refresh_now_playing();
@@ -4146,6 +4177,13 @@ static void update_abs_sync(const device_state_t *state) {
 		return;
 	}
 	audiobookshelf_sync_status_t status = audiobookshelf_sync_status(state->current_file);
+	// Playing creates new checkpoints before earlier ones are acknowledged.
+	// Routine status is useful after pause, not as a permanent banner.
+	if (state->status == AUDIO_STATUS_PLAYING && status != ABS_SYNC_RETRY &&
+		status != ABS_SYNC_SETUP && status != ABS_SYNC_OTHER_SERVER) {
+		lv_obj_set_hidden(abs_sync_label, true);
+		return;
+	}
 	static const char *keys[] = {
 		"abs_sync_checking", "abs_sync_local", "abs_sync_setup", "abs_sync_linked",
 		"abs_sync_pending", "abs_sync_offline", "abs_sync_sending", "abs_sync_synced",
@@ -4213,7 +4251,7 @@ static void update_progress(void) {
 	smooth_timer_sync();
 
 	set_progress_label(state.progress_current_secs, current_total_length);
-	wave_refresh(cover_shown_path, state.progress_current_secs);
+	wave_refresh(state.live ? cover_shown_path : state.current_file, state.progress_current_secs);
 	if (state.status == AUDIO_STATUS_PLAYING && !state.live) {
 		device_state_read_ahead(state.progress_current_secs, state.progress_total_secs);
 	}
@@ -4266,8 +4304,13 @@ static void update_progress(void) {
 		static audio_status_t episode_last_status = AUDIO_STATUS_STOPPED;
 		bool episode_changed = state.status != episode_last_status;
 		episode_last_status = state.status;
-		podcaststate_note(state.current_file, state.progress_current_secs, state.progress_total_secs,
-						  episode_changed);
+		abs_episode_manifest_t episode;
+		if (abs_episode_playback_identity(state.current_file, &episode)) {
+			if (state.status == AUDIO_STATUS_STOPPED) abs_episode_playback_deactivate();
+			else abs_episode_playback_note(state.current_file, state.progress_current_secs, state.progress_total_secs,
+				state.status != AUDIO_STATUS_PLAYING, false);
+		} else podcaststate_note(state.current_file, state.progress_current_secs, state.progress_total_secs,
+			episode_changed);
 	}
 
 	// "Remember track". The decision, and the writing, live in device_state.c:
@@ -4671,31 +4714,35 @@ void player_output_unplugged(const char *what) {
 // A pause and not a stop, and for the same reason as the one above: the point
 // of falling asleep to something is finding it where it was in the morning.
 static void sleep_timer_cb(lv_timer_t *timer) {
-	(void)timer;
-	bool expired = false;
-	for (int i = 0; i < SLEEPTIMER_COUNT; i++) {
-		expired = sleeptimer_expired((sleeptimer_kind_t)i) || expired;
-	}
-	if (!expired || audio_get_status() != AUDIO_STATUS_PLAYING) {
-		return;
+	int source = sleeptimer_armed() ? sleep_source(audio_get_status()) : SLEEP_STOPPED;
+	sleeptimer_note_playing(source);
+	bool expired = sleeptimer_expired();
+	int gain = sleeptimer_gain_q10();
+	audio_set_sleep_gain(gain);
+	lv_timer_set_period(timer, !source ? 1000 : gain < 1024 ? 50 : 100);
+	if (!expired) return;
+
+	// Receivers with no local pause release their input rather than letting
+	// the sender run silently. Playing again requires reconnecting that input.
+	switch (source) {
+	case SLEEP_RADIO: radio_stop(); return;
+	case SLEEP_BT: btreceiver_stop(); return;
+	case SLEEP_AIRPLAY: airplay_set_enabled(false); return;
+	case SLEEP_USB: usbdac_stop(); return;
+	case SLEEP_GAME: gearboy_set_paused(true); return;
+	case SLEEP_METRONOME: metronome_stop(); return;
+	case SLEEP_PLAYER: break;
+	default: return;
 	}
 
-	// A book being put down has two things to settle that a track does not: the
-	// rewind that the next play would otherwise add -- it is for a sentence
-	// somebody interrupted, not for one the player stopped on purpose -- and
-	// the position, written through rather than left to the ten second throttle.
-	if (audiobook_is_playing()) {
-		device_state_t state;
-		device_state_get(&state);
-		audiobook_suppress_rewind_once();
-		audio_pause();
-		apply_playback_status(AUDIO_STATUS_PAUSED);
-		audiobook_note_position(state.progress_current_secs, 0, true);
-		return;
-	}
-
+	bool book = audiobook_is_playing();
+	if (book) audiobook_suppress_rewind_once();
 	audio_pause();
 	apply_playback_status(AUDIO_STATUS_PAUSED);
+	device_state_t state;
+	device_state_get(&state);
+	if (book) audiobook_note_position(state.progress_current_secs, state.progress_total_secs, true);
+	else abs_episode_playback_note(state.current_file, state.progress_current_secs, state.progress_total_secs, true, false);
 }
 
 // The artist line again, after "Use track artist" has been switched. Not a
@@ -5313,13 +5360,8 @@ void player_init(gui_config_t *cfg) {
 	// playing, slow when stopped), in the dark too.
 	power_slow_in_standby(progress_slider_timer, POLL_PERIOD_PLAYING_MS);
 
-	// The sleep timer's own tick. Slowed in standby and not stopped, because
-	// the screen being dark is the normal case for it -- and slowing it costs
-	// nothing in accuracy: the countdown is against the clock, so a late tick
-	// stops the music late by however late it was, not by a tick.
-	sleep_timer = lv_timer_create(sleep_timer_cb, 1000, NULL);
-	lv_timer_pause(sleep_timer); // apply_playback_status starts it when there is a stretch to count
-	power_slow_in_standby(sleep_timer, 5000);
+	// Keep ticking with the display off so a short fade still has steps.
+	lv_timer_create(sleep_timer_cb, 100, NULL);
 
 	lv_obj_t *below_slider_group = lv_obj_create(player_menu);
 	below_slider_obj = below_slider_group;
@@ -5386,7 +5428,7 @@ void player_init(gui_config_t *cfg) {
 	lv_obj_center(repeat_btn_icon);
 	update_repeat_button(); // the icon for the mode already in force
 
-	// The playback-speed gauge, in exactly the same corner: on a book the
+	// The playback-speed label, in exactly the same corner: on a book the
 	// repeat mode is meaningless and the speed is the thing worth reaching,
 	// so one hides and the other appears in its place.
 	lv_obj_t *speed_btn = lv_btn_create(player_controls_buttons);
@@ -5400,10 +5442,9 @@ void player_init(gui_config_t *cfg) {
 	lv_obj_set_ext_click_area(speed_btn, CORNER_BTN_EXT_CLICK);
 	lv_obj_set_hidden(speed_btn, true);
 
-	speed_btn_icon = lv_image_create(speed_btn);
-	lv_image_set_src(speed_btn_icon, &icon_play_speed);
-	lv_obj_add_style(speed_btn_icon, &theme_style_icon, 0);
-	lv_obj_center(speed_btn_icon);
+	speed_btn_label = lv_label_create(speed_btn);
+	lv_obj_set_style_text_font(speed_btn_label, &font_ui_18, 0);
+	lv_obj_center(speed_btn_label);
 	update_speed_button();
 
 	// The overflow menu, mirroring the repeat button on the right: queue and

@@ -6,8 +6,7 @@
 // Durability. The SQLite database on the card is the only durable state; the
 // RAM mirror exists to serve snapshots and the worker without holding
 // read-modify-write sessions open. Every state transition, file commit and
-// removal runs inside one transaction and is followed by a mirror reload
-// (16 rows, cheap), so the database can never drift from what the GUI saw.
+// removal runs inside one transaction. The mirror grows with the on-card queue.
 //
 // One worker, one active job. `abs_download_pump()` performs exactly one step:
 // pausing acknowledgement, auth resolution, identity fetch, one file transfer,
@@ -96,8 +95,8 @@ const char *abs_download_state_name(abs_download_state_t state) {
 #define UNFINISHED_SQL \
 	"('QUEUED','FETCHING','DOWNLOADING','PAUSING','PAUSED','WAITING_NETWORK','FINALIZING')"
 
-// Schema version 1, verbatim from §8.2. The database belongs to the card and
-// its destination files; tokens are never stored in it.
+// The database belongs to the card and its destination files. Tokens are
+// never stored here. Version 2 adds the verified owner for episode jobs.
 static const char *const SCHEMA_SQL =
 	"CREATE TABLE IF NOT EXISTS DOWNLOAD_JOB("
 	"  id INTEGER PRIMARY KEY,"
@@ -125,7 +124,8 @@ static const char *const SCHEMA_SQL =
 	"  resume_seconds REAL NOT NULL DEFAULT -1,"
 	"  ack_reset_done INTEGER NOT NULL DEFAULT 0,"
 	"  created_ms INTEGER NOT NULL DEFAULT 0,"
-	"  updated_ms INTEGER NOT NULL DEFAULT 0);"
+	"  updated_ms INTEGER NOT NULL DEFAULT 0,"
+	"  owner_id TEXT NOT NULL DEFAULT '');"
 	"CREATE TABLE IF NOT EXISTS DOWNLOAD_FILE("
 	"  job_id INTEGER NOT NULL,"
 	"  ordinal INTEGER NOT NULL,"
@@ -139,8 +139,8 @@ static const char *const SCHEMA_SQL =
 	"  PRIMARY KEY(job_id, ordinal));"
 	// §8.2: a partial unique index prevents duplicate unfinished identities
 	// while allowing an explicit later enqueue after terminal removal.
-	"CREATE UNIQUE INDEX IF NOT EXISTS download_job_unfinished"
-	" ON DOWNLOAD_JOB(kind, server, item_id, episode_id)"
+	"CREATE UNIQUE INDEX IF NOT EXISTS download_job_owner_unfinished"
+	" ON DOWNLOAD_JOB(kind, server, item_id, episode_id, owner_id)"
 	" WHERE state IN " UNFINISHED_SQL ";";
 
 // Stages recorded on terminal errors (§8.4). Anything else is coerced to
@@ -178,8 +178,10 @@ static file_identity_t db_identity;     // recorded at init, re-checked per acce
 static unsigned card_generation;        // monotonic across inits, process-wide
 static unsigned snapshot_generation;    // bumped on every committed visible change
 
-static abs_download_job_t jobs[ABS_DL_JOB_CAP]; // mirror, FIFO order by seq
+static abs_download_job_t *jobs; // mirror, FIFO order by seq
+static size_t jobs_capacity;
 static int jobs_count;
+static unsigned view_revision; // changes for both transitions and byte counters
 
 static bool storage_paused;             // §8.4: ENOSPC/card write failure pauses the whole queue
 static bool wait_blocked;               // a job hit the network; FIFO suspended until connectivity changes
@@ -585,19 +587,18 @@ static int schema_version_locked(void) {
 
 static bool ensure_schema_locked(void) {
 	int version = schema_version_locked();
-	// 0 = the database is being created now (or a foreign empty file). Anything
-	// newer than 1 was written by a future player: refuse rather than guess.
-	if (version < 0 || version > 1) {
+	if (version < 0 || version > 2) {
 		fprintf(stderr, "abs-download: refusing download database schema version %d\n", version);
 		return false;
 	}
-	if (!db_exec(SCHEMA_SQL)) {
-		return false;
-	}
-	if (version == 0 && !db_exec("PRAGMA user_version=1")) {
-		return false;
-	}
-	return true;
+	if (version == 2) return db_exec(SCHEMA_SQL);
+	if (!db_exec("BEGIN IMMEDIATE")) return false;
+	bool ok = version != 1 ||
+		(db_exec("ALTER TABLE DOWNLOAD_JOB ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''") &&
+		 db_exec("DROP INDEX IF EXISTS download_job_unfinished"));
+	if (ok && db_exec(SCHEMA_SQL) && db_exec("PRAGMA user_version=2") && db_exec("COMMIT")) return true;
+	db_exec("ROLLBACK");
+	return false;
 }
 
 static sqlite3_stmt *prepare_locked(const char *sql) {
@@ -678,20 +679,52 @@ static void job_from_row(sqlite3_stmt *stmt, abs_download_job_t *j) {
 	j->ack_reset_done = sqlite3_column_int(stmt, 23);
 	j->created_ms = sqlite3_column_int64(stmt, 24);
 	j->updated_ms = sqlite3_column_int64(stmt, 25);
+	snprintf(j->owner_id, sizeof(j->owner_id), "%s", col_text(stmt, 26));
 	j->generation = snapshot_generation;
 }
 
+static bool reserve_jobs(abs_download_job_t **rows, size_t *capacity, size_t count) {
+	if (count <= *capacity) return true;
+	size_t max = SIZE_MAX / sizeof(**rows);
+	if (count > max) return false;
+	size_t next = *capacity ? (*capacity > max / 2 ? max : *capacity * 2) : 16;
+	if (next < count) next = count;
+	abs_download_job_t *grown = realloc(*rows, next * sizeof(**rows));
+	if (!grown) return false;
+	*rows = grown;
+	*capacity = next;
+	return true;
+}
+
 // One committed change = reload the mirror and tag the snapshot generation.
-// The generation is the coalescing hint a >=4 Hz GUI poll compares (§8.1).
 static void reload_locked(void) {
+	long long live_id = 0, live_done = 0, live_total = -1;
+	int live_file = -1;
+	for (int i = 0; i < jobs_count; i++) {
+		if (jobs[i].id != active_id || jobs[i].state != ABS_DL_DOWNLOADING) continue;
+		live_id = jobs[i].id;
+		live_file = jobs[i].file_index;
+		live_done = jobs[i].bytes_done;
+		live_total = jobs[i].bytes_total;
+		break;
+	}
 	jobs_count = 0;
 	active_id = 0;
 	active_state = ABS_DL_QUEUED;
 	sqlite3_stmt *stmt = prepare_locked("SELECT * FROM DOWNLOAD_JOB ORDER BY seq");
+	int rc = SQLITE_ERROR;
 	if (stmt) {
-		while (jobs_count < ABS_DL_JOB_CAP && sqlite3_step(stmt) == SQLITE_ROW) {
+		while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+			if (!reserve_jobs(&jobs, &jobs_capacity, (size_t)jobs_count + 1)) {
+				rc = SQLITE_NOMEM;
+				break;
+			}
 			abs_download_job_t *j = &jobs[jobs_count++];
 			job_from_row(stmt, j);
+			if (j->id == live_id && j->state == ABS_DL_DOWNLOADING && j->file_index == live_file) {
+				j->bytes_done = live_done;
+				j->bytes_total = live_total;
+			}
 			if (j->state == ABS_DL_FETCHING || j->state == ABS_DL_DOWNLOADING ||
 				j->state == ABS_DL_PAUSING || j->state == ABS_DL_FINALIZING) {
 				if (!active_id) {
@@ -702,7 +735,15 @@ static void reload_locked(void) {
 		}
 		sqlite3_finalize(stmt);
 	}
+	if (rc != SQLITE_DONE) {
+		// Never process a partial mirror. The durable rows remain on the card.
+		fprintf(stderr, "abs-download: cannot reload the queue (%d)\n", rc);
+		jobs_count = 0;
+		active_id = 0;
+		stale = true;
+	}
 	snapshot_generation++;
+	view_revision++;
 }
 
 // Persist the mutable work columns of one job row inside the caller's
@@ -1082,6 +1123,7 @@ static bool run_enqueue(const abs_download_enqueue_t *req, bool is_book, long lo
 	char library_id[ABS_DL_ID_MAX] = {0};
 	char item_id[ABS_DL_ID_MAX] = {0};
 	char episode_id[ABS_DL_ID_MAX] = {0};
+	char owner_id[ABS_DL_ID_MAX] = {0};
 	char title[ABS_DL_TITLE_MAX] = {0};
 	char destination[ABS_DL_DEST_MAX] = {0};
 
@@ -1101,7 +1143,8 @@ static bool run_enqueue(const abs_download_enqueue_t *req, bool is_book, long lo
 			return false;
 		}
 	} else if (!copy_request_string(episode_id, sizeof(episode_id), req->episode_id, true, "Episode", error,
-									error_size)) {
+									error_size) ||
+		!copy_request_string(owner_id, sizeof(owner_id), req->owner_id, true, "Owner", error, error_size)) {
 		return false;
 	}
 	if (!server_ok(server)) {
@@ -1131,7 +1174,7 @@ static bool run_enqueue(const abs_download_enqueue_t *req, bool is_book, long lo
 	// §8.1 dedup: an unfinished identity opens its existing row. The partial
 	// unique index is the transactional backstop for any racing writer.
 	sqlite3_stmt *stmt = prepare_locked(
-		"SELECT id FROM DOWNLOAD_JOB WHERE kind=? AND server=? AND item_id=? AND episode_id=?"
+		"SELECT id FROM DOWNLOAD_JOB WHERE kind=? AND server=? AND item_id=? AND episode_id=? AND owner_id=?"
 		" AND state IN " UNFINISHED_SQL);
 	bool have_existing = false;
 	bool inserted_now = false;
@@ -1141,6 +1184,7 @@ static bool run_enqueue(const abs_download_enqueue_t *req, bool is_book, long lo
 		bind_text_or_empty(stmt, 2, server);
 		bind_text_or_empty(stmt, 3, item_id);
 		bind_text_or_empty(stmt, 4, episode_id);
+		bind_text_or_empty(stmt, 5, owner_id);
 		if (sqlite3_step(stmt) == SQLITE_ROW) {
 			existing = sqlite3_column_int64(stmt, 0);
 			have_existing = true;
@@ -1148,19 +1192,9 @@ static bool run_enqueue(const abs_download_enqueue_t *req, bool is_book, long lo
 		sqlite3_finalize(stmt);
 	}
 	if (!have_existing) {
-		int count = 0;
-		stmt = prepare_locked("SELECT COUNT(*) FROM DOWNLOAD_JOB");
-		if (stmt) {
-			if (sqlite3_step(stmt) == SQLITE_ROW) {
-				count = sqlite3_column_int(stmt, 0);
-			}
-			sqlite3_finalize(stmt);
-		}
-		if (count >= ABS_DL_JOB_CAP) {
-			// §8.1: the bound trips the enqueue before any network activity.
+		if (!reserve_jobs(&jobs, &jobs_capacity, (size_t)jobs_count + 1)) {
 			db_exec("ROLLBACK");
-			snprintf(error, error_size, "Queue is full (%d downloads); remove or clear finished ones",
-					 ABS_DL_JOB_CAP);
+			snprintf(error, error_size, "Not enough memory to add the download");
 			pthread_mutex_unlock(&lock);
 			return false;
 		}
@@ -1177,8 +1211,8 @@ static bool run_enqueue(const abs_download_enqueue_t *req, bool is_book, long lo
 		stmt = prepare_locked(
 			"INSERT INTO DOWNLOAD_JOB(kind, profile_id, server, library_id, item_id, episode_id, title,"
 			" destination, state, seq, created_ms, updated_ms, remote_progress, remote_finished,"
-			" remote_updated_ms, index_pending, ack_reset_done)"
-			" VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+			" remote_updated_ms, index_pending, ack_reset_done, owner_id)"
+			" VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
 		if (stmt) {
 			bind_text_or_empty(stmt, 1, kind);
 			bind_text_or_empty(stmt, 2, profile_id);
@@ -1200,6 +1234,7 @@ static bool run_enqueue(const abs_download_enqueue_t *req, bool is_book, long lo
 			sqlite3_bind_int64(stmt, 15, (sqlite3_int64)req->remote_updated_ms);
 			sqlite3_bind_int(stmt, 16, 0); // index_pending
 			sqlite3_bind_int(stmt, 17, 0); // ack_reset_done
+			bind_text_or_empty(stmt, 18, owner_id);
 			bool inserted = sqlite3_step(stmt) == SQLITE_DONE;
 			long long new_id = inserted ? (long long)sqlite3_last_insert_rowid(db) : 0;
 			sqlite3_finalize(stmt);
@@ -1215,13 +1250,14 @@ static bool run_enqueue(const abs_download_enqueue_t *req, bool is_book, long lo
 		// identity so a duplicate becomes the friendly "opens existing row".
 		db_exec("ROLLBACK");
 		stmt = prepare_locked(
-			"SELECT id FROM DOWNLOAD_JOB WHERE kind=? AND server=? AND item_id=? AND episode_id=?"
+			"SELECT id FROM DOWNLOAD_JOB WHERE kind=? AND server=? AND item_id=? AND episode_id=? AND owner_id=?"
 			" AND state IN " UNFINISHED_SQL);
 		if (stmt) {
 			bind_text_or_empty(stmt, 1, kind);
 			bind_text_or_empty(stmt, 2, server);
 			bind_text_or_empty(stmt, 3, item_id);
 			bind_text_or_empty(stmt, 4, episode_id);
+			bind_text_or_empty(stmt, 5, owner_id);
 			if (sqlite3_step(stmt) == SQLITE_ROW) {
 				existing = sqlite3_column_int64(stmt, 0);
 				have_existing = true;
@@ -1248,7 +1284,22 @@ static bool run_enqueue(const abs_download_enqueue_t *req, bool is_book, long lo
 		// (§8.1: selecting an already queued item opens its existing row).
 		*deduped_out = !inserted_now;
 	}
-	reload_locked();
+	if (inserted_now) {
+		// A new row sorts last. Append rather than reading the whole queue on
+		// every enqueue, and leave the active transfer's RAM counters alone.
+		stmt = prepare_locked("SELECT * FROM DOWNLOAD_JOB WHERE id=?");
+		if (stmt) sqlite3_bind_int64(stmt, 1, existing);
+		bool appended = stmt && sqlite3_step(stmt) == SQLITE_ROW;
+		if (appended) {
+			job_from_row(stmt, &jobs[jobs_count++]);
+			snapshot_generation++;
+			view_revision++;
+		}
+		sqlite3_finalize(stmt);
+		if (!appended) reload_locked();
+	} else if (!job_by_id_locked(existing)) {
+		reload_locked();
+	}
 	cv_signal();
 	pthread_mutex_unlock(&lock);
 	return true;
@@ -1564,6 +1615,10 @@ bool abs_download_retry(long long job_id, char *error, size_t error_size) {
 }
 
 bool abs_download_clear_finished(char *error, size_t error_size) {
+	return abs_download_clear_finished_kind(NULL, error, error_size);
+}
+
+bool abs_download_clear_finished_kind(const char *kind, char *error, size_t error_size) {
 	if (error_size) {
 		error[0] = '\0';
 	}
@@ -1573,33 +1628,28 @@ bool abs_download_clear_finished(char *error, size_t error_size) {
 		pthread_mutex_unlock(&lock);
 		return false;
 	}
-	abs_download_job_t finished[ABS_DL_JOB_CAP];
-	int finished_count = 0;
-	for (int i = 0; i < jobs_count && finished_count < ABS_DL_JOB_CAP; i++) {
-		if (jobs[i].state == ABS_DL_DONE || jobs[i].state == ABS_DL_FAILED ||
-			jobs[i].state == ABS_DL_CANCELLED) {
-			finished[finished_count++] = jobs[i];
-		}
-	}
-	db_exec("BEGIN");
-	sqlite3_stmt *del = prepare_locked(
-		"DELETE FROM DOWNLOAD_FILE WHERE job_id IN"
-		" (SELECT id FROM DOWNLOAD_JOB WHERE state IN ('DONE','FAILED','CANCELLED'))");
-	if (del) {
-		sqlite3_step(del);
+	ok = db_exec("BEGIN IMMEDIATE");
+	const char *statements[] = {
+		"DELETE FROM DOWNLOAD_FILE WHERE job_id IN (SELECT id FROM DOWNLOAD_JOB"
+		" WHERE state IN ('DONE','FAILED','CANCELLED') AND (?1 IS NULL OR kind=?1))",
+		"DELETE FROM DOWNLOAD_JOB WHERE state IN ('DONE','FAILED','CANCELLED') AND (?1 IS NULL OR kind=?1)",
+	};
+	for (int i = 0; ok && i < 2; i++) {
+		sqlite3_stmt *del = prepare_locked(statements[i]);
+		ok = del && (kind ? sqlite3_bind_text(del, 1, kind, -1, SQLITE_TRANSIENT) : sqlite3_bind_null(del, 1)) == SQLITE_OK &&
+			sqlite3_step(del) == SQLITE_DONE;
 		sqlite3_finalize(del);
 	}
-	del = prepare_locked("DELETE FROM DOWNLOAD_JOB WHERE state IN ('DONE','FAILED','CANCELLED')");
-	if (del) {
-		sqlite3_step(del);
-		sqlite3_finalize(del);
-	}
-	ok = db_exec("COMMIT");
+	ok = ok && db_exec("COMMIT");
 	if (!ok) {
 		db_exec("ROLLBACK");
 	} else {
-		for (int i = 0; i < finished_count; i++) {
-			delete_job_parts_locked(&finished[i]);
+		// The old mirror is still available under the lock until reload.
+		for (int i = 0; i < jobs_count; i++) {
+			const abs_download_job_t *job = &jobs[i];
+			if ((!kind || !strcmp(job->kind, kind)) && (job->state == ABS_DL_DONE ||
+				job->state == ABS_DL_FAILED || job->state == ABS_DL_CANCELLED))
+				delete_job_parts_locked(job);
 		}
 		// The queue-wide card pause lifts only when its paused job left.
 		if (storage_paused) {
@@ -1625,37 +1675,76 @@ bool abs_download_clear_finished(char *error, size_t error_size) {
 // Snapshot and status (§8.5)
 // ---------------------------------------------------------------------------
 
-bool abs_download_snapshot(abs_download_snapshot_t *out) {
-	if (!out) {
-		return false;
-	}
+bool abs_download_snapshot_update(abs_download_snapshot_t *out, bool *changed) {
+	if (!out) return false;
 	pthread_mutex_lock(&lock);
-	storage_stale_locked(); // a 4 Hz poll is the first to notice a card swap
-	bool ok = armed && !stale;
-	if (ok) {
-		out->generation = snapshot_generation;
-		out->job_count = jobs_count;
-		out->storage_paused = storage_paused;
-		memcpy(out->jobs, jobs, sizeof(jobs[0]) * (size_t)jobs_count);
-	} else {
+	bool ok = armed && !storage_stale_locked();
+	bool refresh = !changed || !out->generation || out->view_revision != view_revision ||
+		out->storage_paused != storage_paused;
+	if (changed) *changed = refresh;
+	if (ok && refresh) ok = reserve_jobs(&out->jobs, &out->capacity, (size_t)jobs_count);
+	if (!ok) {
 		out->generation = 0;
 		out->job_count = 0;
 		out->storage_paused = false;
+	} else if (refresh) {
+		out->generation = snapshot_generation;
+		out->view_revision = view_revision;
+		out->job_count = jobs_count;
+		out->storage_paused = storage_paused;
+		if (jobs_count) memcpy(out->jobs, jobs, sizeof(jobs[0]) * (size_t)jobs_count);
 	}
 	pthread_mutex_unlock(&lock);
 	return ok;
 }
 
-bool abs_download_busy(void) {
+bool abs_download_snapshot(abs_download_snapshot_t *out) { return abs_download_snapshot_update(out, NULL); }
+
+void abs_download_snapshot_release(abs_download_snapshot_t *out) {
+	free(out->jobs);
+	*out = (abs_download_snapshot_t){0};
+}
+
+unsigned abs_download_revision(void) {
 	pthread_mutex_lock(&lock);
-	bool busy = false;
-	for (int i = 0; i < jobs_count; i++) {
-		if (jobs[i].state == ABS_DL_FETCHING || jobs[i].state == ABS_DL_DOWNLOADING ||
-			jobs[i].state == ABS_DL_PAUSING || jobs[i].state == ABS_DL_FINALIZING) {
-			busy = true;
-			break;
+	unsigned revision = armed && !storage_stale_locked() ? snapshot_generation : 0;
+	pthread_mutex_unlock(&lock);
+	return revision;
+}
+
+abs_download_state_t abs_download_episode_state(const char *server, const char *owner,
+	const char *show, const char *episode) {
+	return abs_download_episode_status(server, owner, show, episode, NULL, NULL);
+}
+
+abs_download_state_t abs_download_episode_status(const char *server, const char *owner,
+	const char *show, const char *episode, long long *done, long long *total) {
+	if (done) *done = 0;
+	if (total) *total = -1;
+	if (!server || !owner || !show || !episode || !owner[0] || !episode[0]) return ABS_DL_STATE_COUNT;
+	pthread_mutex_lock(&lock);
+	abs_download_state_t state = ABS_DL_STATE_COUNT;
+	if (armed && !storage_stale_locked()) {
+		for (int i = jobs_count - 1; i >= 0; i--) {
+			const abs_download_job_t *job = &jobs[i];
+			if (!strcmp(job->server, server) && !strcmp(job->owner_id, owner) &&
+				!strcmp(job->item_id, show) && !strcmp(job->episode_id, episode)) {
+				if (state == ABS_DL_STATE_COUNT || job->state < ABS_DL_DONE) {
+					state = job->state;
+					if (done) *done = job->bytes_done;
+					if (total) *total = job->bytes_total;
+				}
+				if (state < ABS_DL_DONE) break;
+			}
 		}
 	}
+	pthread_mutex_unlock(&lock);
+	return state;
+}
+
+bool abs_download_busy(void) {
+	pthread_mutex_lock(&lock);
+	bool busy = active_id != 0;
 	pthread_mutex_unlock(&lock);
 	return busy;
 }
@@ -1777,7 +1866,7 @@ void abs_download_network_changed(void) {
 // imports it.
 // ---------------------------------------------------------------------------
 
-int abs_download_import_pending(char *error, size_t error_size) {
+static int import_pending(bool episodes_only, char *error, size_t error_size) {
 	if (error_size) {
 		error[0] = '\0';
 	}
@@ -1799,10 +1888,18 @@ int abs_download_import_pending(char *error, size_t error_size) {
 	// The candidates are copied once, under the lock: rows can disappear
 	// (Remove/Clear finished) or the card can be pulled while the pass runs,
 	// and each row is re-consulted durably right before its flag is cleared.
-	abs_download_job_t pending[ABS_DL_JOB_CAP];
+	abs_download_job_t *pending = NULL;
+	size_t capacity = 0;
 	int count = 0;
-	for (int i = 0; i < jobs_count && count < ABS_DL_JOB_CAP; i++) {
-		if (jobs[i].state == ABS_DL_DONE && jobs[i].index_pending) {
+	for (int i = 0; i < jobs_count; i++) {
+		if (jobs[i].state == ABS_DL_DONE && jobs[i].index_pending &&
+			(!episodes_only || !strcmp(jobs[i].kind, ABS_DL_KIND_EPISODE))) {
+			if (!reserve_jobs(&pending, &capacity, (size_t)count + 1)) {
+				free(pending);
+				snprintf(error, error_size, "Not enough memory to import downloads");
+				pthread_mutex_unlock(&lock);
+				return -1;
+			}
 			pending[count++] = jobs[i];
 		}
 	}
@@ -1818,8 +1915,9 @@ int abs_download_import_pending(char *error, size_t error_size) {
 		import_running = true;
 		pthread_mutex_unlock(&lock);
 
-		bool ok = cfg.ops->import_resume(cfg.ops->user, &pending[i], first_error,
-										 sizeof(first_error));
+		char import_error[ABS_DL_ERROR_MAX] = {0};
+		bool ok = cfg.ops->import_resume(cfg.ops->user, &pending[i], import_error,
+										 sizeof(import_error));
 
 		// A worker op window may be open while this runs: the import touches
 		// only DONE rows the worker never owns, and audiobookdb serializes
@@ -1848,15 +1946,18 @@ int abs_download_import_pending(char *error, size_t error_size) {
 		// leaves the committed flag of the closed card untouched — recovery
 		// preserves the row and the next completed scan after re-init imports.
 		pthread_mutex_unlock(&lock);
-		if (!ok && !first_error[0]) {
-			// Defensive: a misbehaving op is treated like any other failure.
-			snprintf(first_error, sizeof(first_error), "The resume import failed");
-		}
+		if (!ok && !first_error[0])
+			snprintf(first_error, sizeof(first_error), "%s", import_error[0] ? import_error : "The resume import failed");
 	}
+	free(pending);
 	if (first_error[0] && error_size > strlen(first_error)) {
 		snprintf(error, error_size, "%s", first_error);
 	}
 	return imported;
+}
+
+int abs_download_import_pending(char *error, size_t error_size) {
+	return import_pending(false, error, error_size);
 }
 
 // ---------------------------------------------------------------------------
@@ -1871,9 +1972,11 @@ void abs_download_op_progress(const abs_download_op_ctx_t *ctx, long long done, 
 	abs_download_job_t *j = job_by_id_locked(ctx->job_id);
 	// RAM-backed counters (§8.2): written to the mirror only, persisted at the
 	// next transition. A stale context (different job or phase) is ignored.
-	if (j && ctx->job_id == active_id && ctx->state == j->state) {
+	if (j && ctx->job_id == active_id && ctx->state == j->state &&
+		(j->bytes_done != done || j->bytes_total != total)) {
 		j->bytes_done = done;
 		j->bytes_total = total;
+		view_revision++;
 	}
 	pthread_mutex_unlock(&lock);
 }
@@ -2723,6 +2826,7 @@ static void *worker_main(void *unused) {
 			break;
 		}
 		abs_download_pump();
+		import_pending(true, NULL, 0);
 	}
 	return NULL;
 }
@@ -2799,9 +2903,19 @@ bool abs_download_init(const abs_download_config_t *config) {
 	// The database identity is read after the recovery commit: it is what all
 	// later commands compare against (the card-generation guard).
 	file_identity_read(db_path, &db_identity);
+	reload_locked();
+	if (stale) {
+		sqlite3_close(db);
+		db = NULL;
+		free(jobs);
+		jobs = NULL;
+		jobs_capacity = 0;
+		http_op_destroy(&queue_http_op);
+		pthread_mutex_unlock(&lock);
+		return false;
+	}
 	armed = true;
 	card_generation++;
-	reload_locked();
 	// §8.3 line 559: the queue's abandon joins the shared download turn's
 	// table. Idempotent across card-reopen inits (registration deduplicates
 	// by pointer), and the callback refuses to wake anything while disarmed.
@@ -2875,6 +2989,9 @@ void abs_download_quiesce_storage(void) {
 		}
 	}
 	auth_drop();
+	free(jobs);
+	jobs = NULL;
+	jobs_capacity = 0;
 	jobs_count = 0;
 	active_id = 0;
 	active_state = ABS_DL_QUEUED;

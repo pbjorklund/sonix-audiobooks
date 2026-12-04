@@ -188,17 +188,17 @@ Xvfb -nolisten unix -listen tcp -ac -displayfd 3 -screen 0 600x900x24 \
 	>"$WORK/xvfb.stdout" 2>"$WORK/xvfb.log" 3>"$DISPLAY_FILE" &
 XVFB_PID=$!
 wait_for "Xvfb display assignment" 50 test -s "$DISPLAY_FILE"
-export DISPLAY="localhost:$(cat "$DISPLAY_FILE")"
+export DISPLAY="localhost:$(cat "$DISPLAY_FILE")" SDL_VIDEODRIVER=x11
 
 start_player first-run
 
 # Coordinates are relative to the 480x800 R1 SDL window. The assertions below
 # verify the resulting state, so an upstream layout change fails loudly instead
 # of reporting a false pass.
-click 355 420       # Home -> Audiobooks
-click 438 88        # options button
-click 240 740       # Scan Audiobooks
-click 330 475       # confirmation -> Scan
+click 125 690       # Home -> More
+click 355 220       # More -> Audiobooks
+screenshot scan-offer
+click 240 584       # empty-library Scan button
 
 wait_for "two scanned audiobooks" 300 catalog_ready
 wait_for "two multipart rows" 50 parts_ready
@@ -273,7 +273,8 @@ screenshot checkpoint
 
 stop_player
 start_player resume-run
-click 355 420       # Home -> Audiobooks
+click 125 690       # Home -> More
+click 355 220       # More -> Audiobooks
 click 355 465       # Audiobooks -> Continue
 click 240 180       # Book One
 
