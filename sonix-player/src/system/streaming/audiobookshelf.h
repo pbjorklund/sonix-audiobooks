@@ -135,12 +135,12 @@ typedef struct {
 	double duration;
 	bool downloaded, finished, in_progress;
 } abs_episode_row_t;
-
+// Returns whether a verified server progress snapshot was applied. Local badges may still be set on false.
 bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *owner,
 	abs_episode_row_t *rows, int count, http_op_t *op, bool online);
 
 int audiobookshelf_podcast_shows(const abs_auth_snapshot_t *auth, const char *library,
-	const char *search, int page, int order, audiobookshelf_item_t *out, int cap, bool *more);
+	const char *search, int page, int order, audiobookshelf_item_t *out, int cap, bool *more, http_op_t *op);
 void audiobookshelf_episode_show_title(const abs_auth_snapshot_t *auth, const char *show, http_op_t *op,
 	char title[ABS_NAME_MAX]);
 void audiobookshelf_podcast_unheard(const abs_auth_snapshot_t *auth, const char *owner,
@@ -148,10 +148,10 @@ void audiobookshelf_podcast_unheard(const abs_auth_snapshot_t *auth, const char 
 int audiobookshelf_recent_heard(const abs_auth_snapshot_t *auth, const char *owner,
 	const char *library, int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op);
 int audiobookshelf_latest_episodes(const abs_auth_snapshot_t *auth, const char *library,
-	int page, abs_episode_row_t *out, int cap, bool *more);
+	int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op);
 // Caller owns *out, including for an empty valid show. A negative count is an error.
 int audiobookshelf_show_episodes(const abs_auth_snapshot_t *auth, const char *show,
-	http_op_t *op, abs_episode_row_t **out);
+	http_op_t *op, abs_episode_row_t **out, int *status_out);
 
 typedef struct {
 	audiobookshelf_item_t item;

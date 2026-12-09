@@ -7,6 +7,7 @@
 
 #include "abslist.h"
 #include "src/gui/fonts/fonts.h"
+#include "src/gui/shell/download_progress.h"
 #include "src/gui/shell/popover.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
@@ -209,6 +210,21 @@ static void clear_finished_cb(lv_event_t *e) {
 		toast_error(error[0] ? error : tr("audiobookshelf_request_failed"));
 }
 
+static int queue_download_percent(void *user, int index) {
+	(void)user;
+	if (!snap || index < 0 || index >= snap->job_count) return DOWNLOAD_PROGRESS_HIDDEN;
+	const abs_download_job_t *job = &snap->jobs[index];
+	if (job->state == ABS_DL_FINALIZING) return 99;
+	if (job->state == ABS_DL_FETCHING) return DOWNLOAD_PROGRESS_UNKNOWN;
+	if (job->state != ABS_DL_DOWNLOADING) return DOWNLOAD_PROGRESS_HIDDEN;
+	if (job->file_count <= 0 || job->bytes_total <= 0) return DOWNLOAD_PROGRESS_UNKNOWN;
+	double file = (double)job->bytes_done / job->bytes_total;
+	if (file < 0) file = 0;
+	if (file > 1) file = 1;
+	int percent = (int)(100.0 * (job->file_index + file) / job->file_count);
+	return percent < 0 ? 0 : percent > 99 ? 99 : percent;
+}
+
 // Row text for one pooled row: title over "<state> · <progress>". Progress is
 // the worker's own coarse counters (file index / byte counters, §8.2), so the
 // whole-book percentage is the same weighted shape the old modal showed —
@@ -226,19 +242,7 @@ static void queue_row_bind(void *user, int index, char *title, size_t title_size
 	const char *state = tr(state_keys[job->state]);
 
 	if (job->state == ABS_DL_DOWNLOADING) {
-		// Whole-book percent: finished files count as full, the current file
-		// by its byte counters. Without a server-provided length only the
-		// file position is honest.
-		int percent = -1;
-		if (job->file_count > 0 && job->bytes_total > 0) {
-			long long done = job->bytes_done;
-			if (done < 0) done = 0;
-			if (done > job->bytes_total) done = job->bytes_total;
-			percent = (int)((job->file_index * 100 + done * 100 / job->bytes_total) /
-							job->file_count);
-			if (percent < 0) percent = 0;
-			if (percent > 99) percent = 99; // 100% belongs to DONE, not DOWNLOADING
-		}
+		int percent = queue_download_percent(user, index);
 		char file_of[64];
 		if (job->file_count > 0) {
 			snprintf(file_of, sizeof(file_of), tr("audiobookshelf_queue_file_of"),
@@ -382,6 +386,7 @@ void audiobookshelfqueue_init(gui_config_t *cfg) {
 		.row_gap = 8,
 		.bind = queue_row_bind,
 		.click = queue_row_click,
+		.download_percent = queue_download_percent,
 		.user = NULL,
 	};
 	list = abs_list_create(&cfg_list);

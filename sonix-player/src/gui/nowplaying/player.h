@@ -94,6 +94,8 @@ void player_output_unplugged(const char *what);
 void player_key_play_pause(void);
 void player_key_next(void);
 void player_key_prev(void);
+// Returns false for other media so the key can keep its normal action.
+bool player_key_seek_podcast(bool forward);
 
 // What the player's on-screen prev/next buttons do: seconds-sized skips on an
 // audiobook or podcast, previous/next track otherwise. The control centre

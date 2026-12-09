@@ -21,6 +21,7 @@
 #include "src/gui/streaming/podcastopml.h"
 #include "src/gui/streaming/qobuzart.h"
 #include "src/gui/shell/settingsrow.h"
+#include "src/gui/shell/download_progress.h"
 #include "src/gui/shell/spinner.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/tabbar.h"
@@ -41,6 +42,7 @@
 #include "src/system/device/system.h"
 #include "src/system/core/utils.h"
 #include "src/system/net/wifi.h"
+#include "src/system/net/network_ready.h"
 #include "src/system/net/wifitransfer.h"
 
 // ---------------------------------------------------------------------------
@@ -2146,7 +2148,7 @@ static void row_menu_cb(lv_event_t *e) {
 
 static lv_obj_t *dl_veil;
 static lv_obj_t *dl_name;
-static lv_obj_t *dl_bar;
+static lv_obj_t *dl_ring;
 static lv_obj_t *dl_amount;
 static lv_obj_t *dl_title;
 static lv_timer_t *dl_timer;
@@ -2163,6 +2165,7 @@ static char dl_feed_title[PODCAST_TITLE_MAX];
 
 static void dl_close(void) {
 	lv_timer_pause(dl_timer);
+	download_progress_set(dl_ring, DOWNLOAD_PROGRESS_HIDDEN);
 	lv_obj_set_hidden(dl_veil, true);
 	power_hold_screen_on(false);
 }
@@ -2170,13 +2173,11 @@ static void dl_close(void) {
 // "12.4 / 58.0 MB", or the bytes alone when the server gave no length.
 static void dl_paint(long long done, long long total) {
 	double done_mb = (double)done / (1024.0 * 1024.0);
-	if (total > 0) {
-		int permille = (int)(done * 1000 / total);
-		lv_bar_set_value(dl_bar, permille, LV_ANIM_OFF);
-		lv_label_set_text_fmt(dl_amount, "%.1f / %.1f MB \xC2\xB7 %d%%", done_mb, (double)total / (1024.0 * 1024.0),
-							  permille / 10);
+	int percent = download_progress_percent(done, total);
+	download_progress_set(dl_ring, percent);
+	if (percent >= 0) {
+		lv_label_set_text_fmt(dl_amount, "%.1f / %.1f MB \xC2\xB7 %d%%", done_mb, (double)total / (1024.0 * 1024.0), percent);
 	} else {
-		lv_bar_set_value(dl_bar, 0, LV_ANIM_OFF);
 		lv_label_set_text_fmt(dl_amount, "%.1f MB", done_mb);
 	}
 }
@@ -2300,14 +2301,7 @@ static void dl_build(gui_config_t *cfg) {
 	lv_obj_add_style(dl_name, &theme_style_text_dim, 0);
 	lv_obj_set_style_text_font(dl_name, &font_ui_20, 0);
 
-	dl_bar = lv_bar_create(card);
-	lv_obj_set_size(dl_bar, lv_pct(100), 12);
-	lv_bar_set_range(dl_bar, 0, 1000);
-	lv_obj_set_style_bg_color(dl_bar, theme()->surface_pressed, LV_PART_MAIN);
-	lv_obj_set_style_bg_opa(dl_bar, LV_OPA_COVER, LV_PART_MAIN);
-	lv_obj_set_style_bg_color(dl_bar, theme()->accent, LV_PART_INDICATOR);
-	lv_obj_set_style_radius(dl_bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-	lv_obj_set_style_radius(dl_bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+	dl_ring = download_progress_create(card, 48);
 
 	dl_amount = lv_label_create(card);
 	lv_obj_add_style(dl_amount, &theme_style_text_dim, 0);
@@ -2370,8 +2364,6 @@ void podcastpage_feed_download_many(const int *indices, int count, const char *f
 		return;
 	}
 
-	// Theme colours are read at every opening: the card is built once.
-	lv_obj_set_style_bg_color(dl_bar, theme()->accent, LV_PART_INDICATOR);
 	lv_obj_set_hidden(dl_veil, false);
 	lv_obj_move_foreground(dl_veil);
 	power_hold_screen_on(true);
@@ -3373,19 +3365,7 @@ static lv_obj_t *corner_button(gui_config_t *cfg, int slot, const lv_image_dsc_t
 	return button;
 }
 
-// Written out rather than borrowed: the function of this name in tidalpage.c is
-// a static of that file. Calling it from here compiles on the host, where the
-// preprocessor removes the branch that uses it, and does not link on the
-// device.
-static bool network_up(void) {
-#ifdef HOST_BUILD
-	return true; // the simulator runs on a machine with a network and no wlan0
-#else
-	wifi_status_t status;
-	wifi_get_status(&status);
-	return status.state == WIFI_STATE_CONNECTED && status.ip[0] != '\0';
-#endif
-}
+static bool network_up(void) { return network_ready(); }
 
 // The row under the network notice: it leads to the Wi-Fi settings.
 static void note_wifi_row_cb(lv_event_t *e) {

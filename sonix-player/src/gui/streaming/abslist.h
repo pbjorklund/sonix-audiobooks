@@ -45,6 +45,7 @@ typedef struct {
 	// decorator receives -1 when its pooled row goes out of use.
 	void (*decorate)(void *user, int index, int slot, lv_obj_t *image, lv_obj_t *action);
 	abs_list_click_cb action;
+	int (*download_percent)(void *user, int index); // Optional trailing download ring.
 } abs_list_config_t;
 
 // Builds the canvas and the row pool. Row text and style match the streaming

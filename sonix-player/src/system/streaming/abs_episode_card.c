@@ -319,8 +319,6 @@ static DIR *open_folder(const char *path) {
 	return dir;
 }
 
-// Retain only the sorted window the caller asked for. The card directory's
-// enumeration order is not stable between scans or after a removal.
 static int by_title(const void *a, const void *b) {
 	const abs_episode_row_t *x = a, *y = b;
 	int n = strcasecmp(x->title, y->title);
@@ -342,7 +340,6 @@ static int scan_downloads(const char *server, const char *owner, const char *sho
 	hash(server, owner, hex);
 	snprintf(rel, sizeof(rel), ABS_EPISODE_TREE "/%.24s", hex);
 	if (!abs_download_card_path(rel, root, sizeof(root))) return -1;
-	// Validate all parent components with the same gate as the media path.
 	char probe[ABS_DL_DEST_MAX], checked[SONIX_LINKED_PATH_MAX];
 	snprintf(probe, sizeof(probe), ABS_EPISODE_TREE "/%.24s/000000000000000000000000/000000000000000000000000", hex);
 	if (!abs_episode_card_dir(probe, checked, sizeof(checked))) return -1;
@@ -440,8 +437,7 @@ bool abs_episode_download_remove(const char *server, const char *owner, const ch
 	char removing[SONIX_LINKED_PATH_MAX];
 	if (!path_for(folder, ".abs-episode", marker) || !path_for(folder, ".abs-episode-removing", removing) ||
 		rename(marker, removing) != 0) return false;
-	// The renamed marker keeps the downloaded row out of the index during
-	// removal. Restore visibility if the filesystem refuses the unlink.
+	// Restore visibility if unlinking the audio fails.
 	if (unlink(audio) != 0 && errno != ENOENT) { (void)rename(removing, marker); return false; }
 	remove_cover(folder);
 	(void)unlink(removing);
@@ -469,7 +465,7 @@ typedef struct {
 static bool collect_removal(const abs_episode_manifest_t *id, void *user) {
 	removal_scan_t *scan = user;
 	abs_episode_removal_t *plan = scan->plan;
-	if (!removal_eligible(plan, id->show, id->episode, scan->in_use)) return true;
+	if ((plan->finished_only || (scan->in_use && scan->in_use[0])) && !removal_eligible(plan, id->show, id->episode, scan->in_use)) return true;
 	if (plan->count == scan->capacity) {
 		if (scan->capacity > INT_MAX / 2) return false;
 		int capacity = scan->capacity ? scan->capacity * 2 : ABS_PAGE_LIMIT;
@@ -484,8 +480,8 @@ static bool collect_removal(const abs_episode_manifest_t *id, void *user) {
 	return true;
 }
 
-bool abs_episode_removal_plan(abs_episode_removal_t *plan, const char *in_use) {
-	if (!plan || plan->episodes || (!plan->show[0] && !plan->finished_only)) return false;
+bool abs_episode_download_inventory(abs_episode_removal_t *plan, const char *in_use) {
+	if (!plan || plan->episodes) return false;
 	plan->generation = abs_download_card_generation();
 	if (!plan->generation) return false;
 	plan->count = 0;
@@ -498,6 +494,10 @@ bool abs_episode_removal_plan(abs_episode_removal_t *plan, const char *in_use) {
 		return false;
 	}
 	return true;
+}
+
+bool abs_episode_removal_plan(abs_episode_removal_t *plan, const char *in_use) {
+	return plan && (plan->show[0] || plan->finished_only) && abs_episode_download_inventory(plan, in_use);
 }
 
 int abs_episode_removal_apply(const abs_episode_removal_t *plan, const char *in_use) {

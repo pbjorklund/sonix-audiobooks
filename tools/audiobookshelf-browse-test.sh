@@ -121,6 +121,7 @@ PY
 		"$WORK/browse-live" "$alias_dir"
 
 	log="$alias_dir/progress.requests"
+	if grep -Eq "offline-(stream|http)-sentinel" "$log"; then fail "$ALIAS: offline request reached transport"; fi
 	# The exact §10.1 mapping reached the server for this alias: sort fields and
 	# the desc literal, pages, limit, minified/collapseseries, and filters.
 	grep -q 'sort=media.metadata.title&desc=0&minified=0&collapseseries=0' "$log" || fail "$ALIAS: title sort missing"

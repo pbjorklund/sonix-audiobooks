@@ -1,3 +1,5 @@
+#include "src/system/streaming/abs_episode_cleanup.h"
+#include "src/system/playback/device_state.h"
 #include "src/system/streaming/abs_episode_progress.h"
 #include "src/system/streaming/abs_episode_playback.h"
 #include "src/system/streaming/abs_history.h"
@@ -189,6 +191,102 @@ static void show_projection(void) {
 	assert(abs_show_read(test_read, &p, "show", &rows) == -1 && !rows);
 }
 
+static const char *playing_path;
+static bool swap_during_fetch, truncate_missing;
+static char checked_url[1024];
+static int remaining_show_fetches, deleted_show_fetches;
+
+void device_state_get(device_state_t *out) {
+	memset(out, 0, sizeof(*out));
+	if (playing_path) snprintf(out->current_file, sizeof(out->current_file), "%s", playing_path);
+}
+
+int audiobookshelf_show_episodes(const abs_auth_snapshot_t *auth, const char *show,
+	http_op_t *op, abs_episode_row_t **out, int *status) {
+	(void)op;
+	assert(!strcmp(auth->server, "https://cleanup.test"));
+	*out = NULL;
+	if (swap_during_fetch) { ++card_generation; return -1; }
+	if (!strcmp(show, "still-on-server")) {
+		++remaining_show_fetches;
+		*status = 200;
+		*out = calloc(1, sizeof(**out));
+		assert(*out);
+		strcpy((*out)->episode_id, "kept");
+		return 1;
+	}
+	if (!strcmp(show, "denied")) { *status = 403; return -1; }
+	if (!strcmp(show, "malformed")) { *status = 200; return -1; }
+	if (!strcmp(show, "offline")) return -1;
+	if (!strcmp(show, "gone")) ++deleted_show_fetches;
+	*status = 404;
+	return -1;
+}
+
+char *http_url_encode(const char *in, char *out, size_t cap) {
+	assert(strlen(in) < cap);
+	return strcpy(out, in);
+}
+
+bool http_request(const char *url, const http_req_t *req, char **out, size_t *len, size_t cap,
+	int timeout, int *status) {
+	(void)cap; (void)timeout;
+	assert(req->same_origin_only && req->want_error_body);
+	assert(!strncmp(url, "https://cleanup.test/api/items/", strlen("https://cleanup.test/api/items/")));
+	assert(strlen(url) < sizeof(checked_url));
+	strcpy(checked_url, url);
+	if (strstr(url, "/redirect")) strcpy(checked_url, "https://cleanup.test/wrong-route");
+	assert(!strstr(url, "/denied") && !strstr(url, "/malformed") && !strstr(url, "/offline"));
+	*out = strdup(strstr(url, "/proxy") ? "<html>Not Found</html>" : "Not Found");
+	assert(*out);
+	*len = strlen(*out);
+	*status = 404;
+	return true;
+}
+
+bool http_last_truncated(void) { return truncate_missing; }
+const char *http_last_final_url(void) { return checked_url; }
+
+static void cleanup_deleted_downloads(void) {
+	abs_auth_snapshot_t auth = {.server = "https://cleanup.test", .token = "disposable"};
+	abs_episode_manifest_t id = {.server = "https://cleanup.test", .owner = "owner", .show = "still-on-server",
+		.episode = "kept", .file = "file", .audio = "audio-0123456789abcdef.mp3", .title = "Episode",
+		.bytes = 1, .duration = 100};
+	const char *shows[] = {"still-on-server", "still-on-server", "gone", "gone", "proxy", "redirect", "offline", "denied", "malformed", "gone"};
+	const char *episodes[] = {"kept", "removed", "both-gone", "playing", "a", "b", "c", "d", "e", "other-account"};
+	char paths[sizeof(shows) / sizeof(*shows)][SONIX_LINKED_PATH_MAX];
+	for (size_t i = 0; i < sizeof(shows) / sizeof(*shows); i++) {
+		strcpy(id.show, shows[i]); strcpy(id.episode, episodes[i]);
+		if (i == 9) strcpy(id.owner, "another-owner");
+		fixture_episode(&id, paths[i], sizeof(paths[i]));
+	}
+	strcpy(id.show, shows[1]); strcpy(id.episode, episodes[1]); strcpy(id.owner, "owner");
+	abs_episode_checkpoint_t checkpoint = {.identity = id, .seconds = 34, .duration = 100};
+	assert(abs_episode_progress_save(progress_db, &checkpoint));
+	playing_path = paths[3];
+	http_op_t op;
+	http_op_init(&op);
+	http_op_cancel(&op);
+	assert(!abs_episode_cleanup_deleted(&auth, "owner", &op));
+	http_op_clear(&op);
+	swap_during_fetch = true;
+	assert(!abs_episode_cleanup_deleted(&auth, "owner", &op));
+	swap_during_fetch = false;
+	truncate_missing = true;
+	assert(abs_episode_cleanup_deleted(&auth, "owner", &op) == 1);
+	assert(access(paths[2], F_OK) == 0);
+	truncate_missing = false;
+	remaining_show_fetches = deleted_show_fetches = 0;
+	assert(abs_episode_cleanup_deleted(&auth, "owner", &op) == 1);
+	assert(remaining_show_fetches == 1 && deleted_show_fetches == 1);
+	for (size_t i = 0; i < sizeof(shows) / sizeof(*shows); i++)
+		assert((access(paths[i], F_OK) != 0) == (i == 1 || i == 2));
+	assert(abs_episode_progress_get(progress_db, &id, &checkpoint) && checkpoint.seconds == 34);
+	playing_path = NULL;
+	assert(abs_episode_cleanup_deleted(&auth, "owner", &op) == 1 && access(paths[3], F_OK) != 0);
+	http_op_destroy(&op);
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 2);
 	show_projection();
@@ -241,7 +339,8 @@ int main(int argc, char **argv) {
 	assert(abs_history_ack(db, listen.scope, saved.id));
 	assert(abs_history_next(db, "books", &saved) && !strcmp(saved.item, "book"));
 	download_groups(db, argv[1]);
+	cleanup_deleted_downloads();
 	assert(abs_history_next(db, "books", &saved) && !strcmp(saved.item, "book"));
 	assert(sqlite3_close(db) == SQLITE_OK);
-	puts("ABS episodes: bounded show parsing, progress restart/CAS/account isolation, and history migration passed.");
+	puts("ABS episodes: bounded show parsing, server-deleted download cleanup, progress isolation, and history migration passed.");
 }

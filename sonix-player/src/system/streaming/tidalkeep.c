@@ -8,6 +8,7 @@
 
 #include "src/system/core/config.h"
 #include "src/system/core/utils.h"
+#include "src/system/net/network_ready.h"
 #include "src/system/streaming/tidalcache.h"
 
 // How many times one track is tried before it is given up as failed. A play
@@ -242,6 +243,11 @@ static void *worker_main(void *unused) {
 			current_id = 0;
 			pthread_cond_wait(&wake, &lock);
 		}
+		if (!network_ready()) {
+			pthread_mutex_unlock(&lock);
+			sleep(TIDALKEEP_RETRY_DELAY_SECS);
+			continue;
+		}
 		keep_node_t *node = pop(&queue);
 		tidalkeep_item_t item = node->item;
 		current_id = item.track.id;
@@ -273,13 +279,14 @@ static void *worker_main(void *unused) {
 			tidalcache_download_extras(&item.track);
 		}
 
-		bool retry = !ok && item.attempts + 1 < TIDALKEEP_ATTEMPTS;
+		bool offline = !network_ready();
+		bool retry = !ok && (offline || item.attempts + 1 < TIDALKEEP_ATTEMPTS);
 		if (retry) {
 			// Before the re-queue, not after: the loop is free the moment the
 			// lock opens, and without this the same track is fetched again at
 			// once.
 			sleep(TIDALKEEP_RETRY_DELAY_SECS);
-			item.attempts++;
+			if (!offline) item.attempts++;
 		}
 
 		pthread_mutex_lock(&lock);

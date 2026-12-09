@@ -1,0 +1,105 @@
+#include "src/system/streaming/abs_episode_bulk.h"
+#include "src/system/library/audiobookdb.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// 1000 eligible rows plus one finished and one already on the card.
+enum { CATALOGUE_SIZE = 1002 };
+static bool progress_ok = true, fail_second_page;
+
+static void episode_row(abs_episode_row_t *row, int i, bool latest) {
+	*row = (abs_episode_row_t){0};
+	strcpy(row->show_id, latest && i >= 500 ? "another-show" : "show");
+	snprintf(row->episode_id, sizeof(row->episode_id), "episode-%d", i);
+	snprintf(row->title, sizeof(row->title), "Episode %d", i);
+}
+
+int audiobookshelf_show_episodes(const abs_auth_snapshot_t *auth, const char *show,
+	http_op_t *op, abs_episode_row_t **out, int *status_out) {
+	(void)auth; (void)op; (void)status_out;
+	assert(!strcmp(show, "show"));
+	*out = calloc(CATALOGUE_SIZE, sizeof(**out));
+	assert(*out);
+	for (int i = 0; i < CATALOGUE_SIZE; i++) episode_row(&(*out)[i], i, false);
+	return CATALOGUE_SIZE;
+}
+
+int audiobookshelf_latest_episodes(const abs_auth_snapshot_t *auth, const char *library,
+	int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op) {
+	(void)auth; (void)op;
+	assert(!strcmp(library, "library"));
+	if (fail_second_page && page == 1) return -1;
+	int n = 0;
+	for (int i = page * cap; n < cap && i < CATALOGUE_SIZE; i++) episode_row(&out[n++], i, true);
+	*more = n == cap;
+	return n;
+}
+
+bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *owner,
+	abs_episode_row_t *rows, int count, http_op_t *op, bool online) {
+	(void)auth; (void)op;
+	assert(online && !strcmp(owner, "owner") && count == CATALOGUE_SIZE);
+	rows[0].in_progress = true;
+	rows[1].finished = true;
+	return progress_ok;
+}
+
+bool audiobookdb_episode_get(const abs_episode_manifest_t *id, abs_episode_checkpoint_t *out, unsigned *generation) {
+	(void)generation;
+	assert(!strcmp(id->server, "http://example.test") && !strcmp(id->owner, "owner"));
+	// Latest already filters server-finished episodes. A pending local finish
+	// can be newer than that server list; a synced local checkpoint cannot.
+	if (!strcmp(id->episode, "episode-1")) *out = (abs_episode_checkpoint_t){.dirty = true, .finished = true};
+	else if (!strcmp(id->episode, "episode-3")) *out = (abs_episode_checkpoint_t){.finished = true};
+	else return false;
+	return true;
+}
+
+bool abs_episode_download_path(const char *server, const char *owner, const char *show,
+	const char *episode, abs_episode_manifest_t *out, char *path, size_t cap) {
+	(void)show; (void)out; (void)path; (void)cap;
+	assert(!strcmp(server, "http://example.test") && !strcmp(owner, "owner"));
+	return !strcmp(episode, "episode-2");
+}
+
+int main(int argc, char **argv) {
+	assert(argc == 3);
+	bool latest = !strcmp(argv[2], "latest");
+	const char *show = latest ? "" : "show";
+	abs_auth_snapshot_t auth = {.profile_id = "profile", .server = "http://example.test"};
+	abs_download_config_t cfg = {.sd_root = argv[1]};
+	assert(abs_download_init(&cfg));
+	int queued = -1;
+	if (latest) {
+		fail_second_page = true;
+		assert(!abs_episode_queue_unfinished(&auth, "owner", "library", show, NULL, &queued));
+		assert(queued == ABS_PAGE_LIMIT - 2);
+		fail_second_page = false;
+	} else {
+		progress_ok = false;
+		assert(!abs_episode_queue_unfinished(&auth, "owner", "library", show, NULL, &queued));
+		assert(!queued);
+		progress_ok = true;
+	}
+	assert(abs_episode_queue_unfinished(&auth, "owner", "library", show, NULL, &queued));
+	assert(queued == 1000 - (latest ? ABS_PAGE_LIMIT - 2 : 0));
+	assert(abs_episode_queue_unfinished(&auth, "owner", "library", show, NULL, &queued) && !queued);
+	abs_download_quiesce_storage();
+	assert(abs_download_init(&cfg));
+	abs_download_snapshot_t snap = {0};
+	assert(abs_download_snapshot(&snap) && snap.job_count == 1000);
+	for (int i = 0; i < snap.job_count; i++) {
+		int index = i == 0 ? 0 : i + 2;
+		abs_episode_row_t expected;
+		episode_row(&expected, index, latest);
+		assert(!strcmp(snap.jobs[i].item_id, expected.show_id));
+		assert(!strcmp(snap.jobs[i].episode_id, expected.episode_id));
+		assert(!strcmp(snap.jobs[i].owner_id, "owner"));
+	}
+	abs_download_snapshot_release(&snap);
+	abs_download_quiesce_storage();
+	printf("%s: 1000 unique unfinished jobs survived reopening the queue\n", argv[2]);
+}

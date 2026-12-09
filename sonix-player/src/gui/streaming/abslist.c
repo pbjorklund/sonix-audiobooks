@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "src/gui/fonts/fonts.h"
+#include "src/gui/shell/download_progress.h"
 #include "src/gui/shell/theme.h"
 
 // ---------------------------------------------------------------------------
@@ -39,6 +40,7 @@ struct abs_list {
 	lv_obj_t *subtitles[ABS_LIST_ROW_POOL];
 	lv_obj_t *images[ABS_LIST_ROW_POOL];
 	lv_obj_t *actions[ABS_LIST_ROW_POOL];
+	lv_obj_t *rings[ABS_LIST_ROW_POOL];
 	int row_index[ABS_LIST_ROW_POOL]; // the data row each pool row is showing
 	int count;
 	int row_height;
@@ -47,6 +49,7 @@ struct abs_list {
 	bool two_line;
 	abs_list_bind_cb bind;
 	abs_list_click_cb click, action;
+	int (*download_percent)(void *user, int index);
 	void (*decorate)(void *user, int index, int slot, lv_obj_t *image, lv_obj_t *action);
 	void *user;
 };
@@ -83,6 +86,7 @@ static void abs_list_rebind(abs_list_t *list) {
 		lv_obj_t *row = list->rows[i];
 		if (list->noted || i >= window) {
 			lv_obj_set_hidden(row, true);
+			download_progress_set(list->rings[i], DOWNLOAD_PROGRESS_HIDDEN);
 			if (list->decorate) list->decorate(list->user, -1, i, list->images[i], list->actions[i]);
 			continue;
 		}
@@ -99,6 +103,7 @@ static void abs_list_rebind(abs_list_t *list) {
 			lv_obj_set_hidden(subtitle_label, !subtitle[0]);
 		}
 		if (list->decorate) list->decorate(list->user, index, i, list->images[i], list->actions[i]);
+		if (list->download_percent) download_progress_set(list->rings[i], list->download_percent(list->user, index));
 	}
 	// The note shares the canvas and the scroll: on top of the rows when
 	// shown, out of the way (and hidden) when not.
@@ -231,6 +236,13 @@ static lv_obj_t *make_row(abs_list_t *list, int slot) {
 		lv_obj_center(icon);
 		lv_obj_set_hidden(action, true);
 	}
+	if (list->download_percent) {
+		lv_obj_set_width(title, lv_pct(87));
+		lv_obj_set_width(subtitle, lv_pct(87));
+		lv_obj_t *ring = list->rings[slot] = download_progress_create(row, 32);
+		lv_obj_set_ignore_layout(ring, true);
+		lv_obj_align(ring, LV_ALIGN_RIGHT_MID, 0, 0);
+	}
 	return row;
 }
 
@@ -255,6 +267,7 @@ abs_list_t *abs_list_create(const abs_list_config_t *cfg) {
 	list->user = cfg->user;
 	list->decorate = cfg->decorate;
 	list->action = cfg->action;
+	list->download_percent = cfg->download_percent;
 
 	list->canvas = lv_obj_create(cfg->parent);
 	// A plain spacer, not a themed card: every default style goes first so the

@@ -4438,24 +4438,21 @@ void player_key_play_pause(void) {
 	apply_playback_status(device_state_toggle_play_pause());
 }
 
-void player_key_next(void) {
-	if (live_step(1)) {
-		return;
-	}
+bool player_key_seek_podcast(bool forward) {
+	device_state_t state;
+	device_state_get(&state);
+	if (state.live || !podcastcache_is_episode(state.current_file)) return false;
+	audiobook_seek_by(forward ? podcast_skip_forward() : -podcast_skip_back(), &state);
+	update_progress();
+	return true;
+}
 
-	// On a track coming from DLNA, "next" is a question for the phone: the
-	// queue is its own.
+void player_key_next(void) {
+	if (live_step(1)) return;
 	if (dlna_owns_playback()) {
 		dlna_request_next();
 		return;
 	}
-
-	// The side keys stay previous/next track on a podcast, deliberately. A
-	// book is a single file, so "next track" means nothing there and the keys
-	// become jumps. A podcast sits in a real queue of episodes: if the side
-	// keys also jumped thirty seconds, there would be no way to reach the next
-	// episode without opening the queue. This way both exist -- jumps on
-	// screen, episode change under the finger.
 	if (audiobook_mode) {
 		device_state_t state;
 		device_state_get(&state);

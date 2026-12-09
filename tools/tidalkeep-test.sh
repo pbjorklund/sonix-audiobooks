@@ -26,6 +26,12 @@ gcc -Wall -Wextra -Werror -I"$player" "$root/tools/tidalsaved-test.c" \
 mkdir "$work/saved"
 "$work/tidalsaved-test" "$work/saved"
 
+mkdir -p "$work/one/.local/tidal-cache" "$work/two/.local/tidal-cache"
+gcc -Wall -Wextra -Werror -I"$player" "$root/tools/navigation-cache-test.c" \
+	"$player/src/gui/streaming/abs_nav_cache.c" "$player/src/system/streaming/tidal_kept_index.c" \
+	"$player/src/system/streaming/tidalsaved.c" -lsqlite3 -o "$work/navigation-cache-test"
+"$work/navigation-cache-test" "$work/one" "$work/two"
+
 # Every string the download UI shows must exist in every language file: a
 # missing key would be displayed as its own tag.
 "$root/tools/tidal-language-test.sh" "$@"

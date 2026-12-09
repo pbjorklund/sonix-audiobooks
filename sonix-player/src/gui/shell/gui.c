@@ -503,11 +503,10 @@ static void modal_init(gui_config_t *cfg) {
 
 static void key_async_cb(void *user_data) {
 	gui_key_t key = (gui_key_t)(uintptr_t)user_data;
+	bool seek_podcast = key == GUI_KEY_NEXT_SEEK_PODCAST || key == GUI_KEY_PREV_SEEK_PODCAST;
+	if (seek_podcast) key = key == GUI_KEY_NEXT_SEEK_PODCAST ? GUI_KEY_NEXT : GUI_KEY_PREV;
 
-	// The side keys act on the local transport, and there are states in which
-	// that transport is not what the device is doing. Pressing them then does
-	// not do nothing -- it starts a local track underneath whatever is actually
-	// going on, which is worse than nothing.
+	// Do not start local playback while another mode owns the output.
 	if (usbdac_is_active() || wifitransfer_running()) {
 		return;
 	}
@@ -516,11 +515,7 @@ static void key_async_cb(void *user_data) {
 		return;
 	}
 
-	// Receiver mode is the exception, and the only one: the press still means
-	// what it says, it just has somewhere else to go. The music is on the phone
-	// at the other end, so the key is sent there over AVRCP -- which is exactly
-	// what a pair of headphones does with its own buttons, and this device is
-	// the headphones now.
+	// In Bluetooth receiver mode, forward the standard key to the source.
 	switch (key) {
 	case GUI_KEY_PLAY_PAUSE:
 		if (btreceiver_key(BTRECEIVER_PLAY_PAUSE)) {
@@ -537,7 +532,10 @@ static void key_async_cb(void *user_data) {
 			return;
 		}
 		break;
+	default:
+		return;
 	}
+	if (seek_podcast && player_key_seek_podcast(key == GUI_KEY_NEXT)) return;
 
 	switch (key) {
 	case GUI_KEY_PLAY_PAUSE:
@@ -549,14 +547,12 @@ static void key_async_cb(void *user_data) {
 	case GUI_KEY_PREV:
 		player_key_prev();
 		break;
+	default:
+		break;
 	}
 }
 
-// gui_post, not lv_async_call: this arrives from the AVRCP reader thread that
-// system.c starts for a connected Bluetooth remote. lv_async_call appends to
-// the timer list the GUI thread is walking, unlocked -- see the bridge at the
-// top of this file. The same list carries the player's progress timer, the one
-// that advances the queue when a track ends.
+// Button threads must post to the GUI thread rather than touching LVGL.
 void gui_notify_key(gui_key_t key) { gui_post(key_async_cb, (void *)(uintptr_t)key); }
 
 static void volume_async_cb(void *user_data) {

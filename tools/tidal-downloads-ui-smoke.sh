@@ -67,20 +67,20 @@ export DISPLAY SDL_VIDEODRIVER=x11
 start_player() {
 (cd "$WORK/run"; exec env SONIX_SD_ROOT="$CARD" SONIX_CONFIG="$WORK/config.ini" SONIX_LOG="$WORK/player.log" SONIX_CONFIRM_DUMP=1 "$ROOT/sonix-player/sonix_player_host") >"$WORK/player.stdout" 2>&1 &
 PLAYER=$!
-WINDOW=
 for ((i=0; i<100; i++)); do
+    grep -q 'Entering main event loop' "$WORK/player.log" 2>/dev/null || { sleep .1; continue; }
     WINDOW=$(xdotool search --onlyvisible --pid "$PLAYER" 2>/dev/null | tail -n1 || true)
     [[ -z $WINDOW ]] || break
     sleep .1
 done
 [[ -n $WINDOW ]]
-sleep 1
 }
 start_player
 click() { xdotool mousemove --window "$WINDOW" "$1" "$2" click 1; sleep .8; }
 shot() { scrot -o "$WORK/$1.png"; }
 assert_label() {
-    tesseract "$WORK/$1.png" stdout 2>/dev/null | grep -F "$2" >/dev/null
+    tesseract "$WORK/$1.png" stdout 2>/dev/null | grep -F "$2" >/dev/null ||
+        ffmpeg -v error -i "$WORK/$1.png" -vf 'scale=iw*2:ih*2' -frames:v 1 -f image2pipe -c:v png - | tesseract stdin stdout --psm 11 2>/dev/null | grep -F "$2" >/dev/null
 }
 if [[ ${1:-} == home ]]; then
     for ((i=0; i<20; i++)); do
@@ -605,11 +605,10 @@ if [[ ${1:-} == favourites ]]; then
     ffmpeg -v error -i "$WORK/queued.png" -pix_fmt rgb24 -f rawvideo - | python3 -c '
 import sys
 pixels = sys.stdin.buffer.read()
-def icon(x1, y1, x2, y2):
-    return sum(min(pixels[(600*y+x)*3:(600*y+x)*3+3]) > 150
-               for y in range(y1,y2) for x in range(x1,x2))
-assert icon(480, 228, 510, 260) > 20, "active download icon not visible"
-assert icon(475, 322, 512, 350) > 20, "pending queue icon not visible"
+def crop(x1, y1, x2, y2):
+    return (pixels[(600*y+x)*3:(600*y+x)*3+3] for y in range(y1,y2) for x in range(x1,x2))
+assert sum(b > 150 and b > 2*r for r, g, b in crop(480, 228, 510, 260)) > 6, "active download ring not visible"
+assert sum(min(rgb) > 150 for rgb in crop(475, 322, 512, 350)) > 20, "pending queue icon not visible"
 '
     touch "$WORK/release-21"
     for ((i=0; i<80; i++)); do [[ ! -e $WORK/active-22 ]] || break; sleep .1; done
@@ -655,7 +654,7 @@ assert icon(475, 322, 512, 350) > 20, "pending queue icon not visible"
     ffmpeg -v error -i "$WORK/album-track-active.png" -pix_fmt rgb24 -f rawvideo - | python3 -c '
 import sys
 p = sys.stdin.buffer.read()
-assert sum(min(p[(600*y+x)*3:(600*y+x)*3+3]) > 150 for y in range(228,260) for x in range(480,513)) > 20
+assert sum(p[i+2] > 150 and p[i+2] > 2*p[i] for i in ((600*y+x)*3 for y in range(228,260) for x in range(480,513))) > 6
 '
     touch "$WORK/release-21"
     for ((i=0; i<80; i++)); do [[ ! -s $CARD/.local/tidal-cache/21.keep ]] || break; sleep .1; done

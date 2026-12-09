@@ -212,6 +212,7 @@ bool tidalcache_kept_track(long id, tidal_track_t *out);
 
 // Count complete, kept tracks by album ID in one scan of the card.
 void tidalcache_reset_album_counts(void);
+unsigned tidalcache_kept_revision(void);
 void tidalcache_kept_album_counts(const char *const *album_ids, int *counts, int count);
 
 // Deletes a track's files and sidecars and lifts its keep marker.

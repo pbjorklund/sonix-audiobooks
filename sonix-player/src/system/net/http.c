@@ -1,7 +1,7 @@
 #define _GNU_SOURCE 1
 
 #include "http.h"
-
+#include "network_ready.h"
 #include "src/system/net/tls.h"
 #include "src/system/core/lang.h"
 
@@ -417,10 +417,8 @@ static bool conn_write_all_op(conn_t *c, const char *data, size_t len, http_op_t
 static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, char *err, size_t err_size, http_op_t *op) {
 	c->fd = -1;
 	c->tls = NULL;
-	if (err && err_size) {
-		err[0] = 0;
-	}
-
+	if (err && err_size) err[0] = 0;
+	if (!network_ready()) { set_last_error("%s", tr("enable_wi_fi_first")); return false; }
 	bool published = false;
 	c->fd = connect_to(u->host, u->port, timeout_secs, op, &published);
 	if (c->fd < 0) {

@@ -29,6 +29,7 @@
 #include "src/system/device/system.h"
 #include "src/system/core/utils.h"
 #include "src/system/net/wifi.h"
+#include "src/system/net/network_ready.h"
 #include "src/system/net/wifitransfer.h"
 
 // ---------------------------------------------------------------------------
@@ -2253,17 +2254,7 @@ static void open_wifi_settings_cb(lv_event_t *e) {
 // Whether the network is actually up. Qobuz has nothing to show without it:
 // every list comes from the server, and with no IP address each request ends in
 // a generic error that does not tell the user the one thing they need to know.
-static bool wifi_is_connected(void) {
-#ifdef HOST_BUILD
-	// The simulator runs on a machine that has a network but no wlan0: without
-	// this the page would not be testable.
-	return true;
-#else
-	wifi_status_t status;
-	wifi_get_status(&status);
-	return status.state == WIFI_STATE_CONNECTED && status.ip[0] != '\0';
-#endif
-}
+static bool wifi_is_connected(void) { return network_ready(); }
 
 static void rebuild_home(void) {
 	lv_obj_clean(home_container);

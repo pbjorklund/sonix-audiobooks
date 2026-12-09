@@ -115,7 +115,7 @@ fi
 Xvfb -nolisten unix -listen tcp -ac -displayfd 3 -screen 0 600x900x24 >"$WORK/x.log" 2>&1 3>"$WORK/display" &
 X=$!
 wait_for Xvfb test -s "$WORK/display"
-export DISPLAY="localhost:$(<"$WORK/display")" SDL_VIDEODRIVER=x11
+export DISPLAY="localhost:$(<"$WORK/display")" SDL_VIDEODRIVER=x11 SONIX_TEST_OFFLINE_FLAG="$WORK/nav-wifi-off"
 start_player() {
     local name=$1
     (
@@ -195,7 +195,6 @@ fi
 click 356 160
 click 124 704 1.4
 shot root
-# Open the podcast library beneath the Audiobooks group.
 click 250 736 1
 shot library
 click 250 200 1.4
@@ -287,6 +286,8 @@ fi
 click 43 88
 click 250 307 1.2
 wait_for latest request 'GET /api/libraries/lib-pod-2/recent-episodes?'
+# shellcheck source=tools/audiobookshelf-nav-cache-check.sh
+if [[ ${SONIX_PODCAST_SMOKE_NAV_CACHE:-0} == 1 ]]; then source "$ROOT/tools/audiobookshelf-nav-cache-check.sh"; exit 0; fi
 if [[ ${SONIX_PODCAST_SMOKE_FILTERS:-0} == 1 ]]; then
     shot latest-unheard
     tesseract "$WORK/latest-unheard.png" stdout 2>/dev/null | grep -F 'Episode 001' >/dev/null ||
@@ -423,9 +424,9 @@ else
 fi
 printf '%s: %d of %d audio bytes present at decoder startup\n' "$FORMAT" "$cached_bytes" "$media_bytes"
 awk '/^VmHWM:/ { print "Simulator peak RSS at decoder startup:", $2, $3 }' "/proc/$PLAYER/status"
+if [[ ${SONIX_PODCAST_SMOKE_KEYS:-0} == 1 ]]; then source "$ROOT/tools/audiobookshelf-podcast-smoke-keys.sh"; fi
 if [[ ${SONIX_PODCAST_SMOKE_FINISH:-0} == 1 ]]; then
     wait_for 'full stream before seeking' cmp -s "$cache" "$MEDIA"
-    # Drag the slider near the end, then let playback reach EOF on its own.
     shot before-finish
     xdotool mousemove --window "$WINDOW" 164 608 mousedown 1
     for x in 220 270 320 370 430; do
@@ -494,8 +495,7 @@ for start in range(0, len(window), rate // 100):
     assert max(map(abs, window[start:start + rate // 100])) > 10, '10 ms dropout around handoff'
 def peak_step(block):
     return max(abs(b - a) for a, b in zip(block, block[1:]))
-# The ALSA file sink may capture full-scale decoder output or attenuated
-# samples. Compare the splice window to the same fixture immediately before it.
+# Compare against the immediately preceding samples, at the same mixer gain.
 reference = window[:rate // 4]
 assert peak_step(window) < 2 * peak_step(reference) + 4, 'sample discontinuity around handoff'
 PY

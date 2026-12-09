@@ -43,6 +43,7 @@
 // ---------------------------------------------------------------------------
 
 #include "abs_download.h"
+#include "src/system/net/network_ready.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -2708,13 +2709,8 @@ bool abs_download_pump(void) {
 		return did;
 	}
 	if (!active_id) {
-		// §8.4, timer half: an expired WAITING_NETWORK wait requeues on the
-		// pump regardless of any connectivity notification — a server that
-		// returned while the link stayed up gets its bounded automatic retry
-		// from the worker's own deadline, not only from a wifi event. This
-		// covers both suspension shapes: the FIFO-wide wait_blocked stall, and
-		// the rarer row whose suspension a connectivity change already lifted
-		// while its own window was still running.
+		// Leave the durable queue intact while there is no usable connection.
+		if (!network_ready()) { pthread_mutex_unlock(&lock); return false; }
 		bool any_waiting = false;
 		for (int i = 0; i < jobs_count && !any_waiting; i++) {
 			any_waiting = jobs[i].state == ABS_DL_WAITING_NETWORK;
@@ -2759,7 +2755,7 @@ static bool pump_has_work_locked(void) {
 	if (active_id) {
 		return true; // PAUSING ack / FETCHING / DOWNLOADING / FINALIZING steps
 	}
-	return !storage_paused && !wait_blocked && first_queued_locked() != 0;
+	return network_ready() && !storage_paused && !wait_blocked && first_queued_locked() != 0;
 }
 
 // The earliest moment a suspended WAITING_NETWORK job's per-job backoff

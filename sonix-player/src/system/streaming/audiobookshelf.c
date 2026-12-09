@@ -1,4 +1,5 @@
 #include "audiobookshelf.h"
+#include "src/system/net/network_ready.h"
 #include "abs_profiles.h"
 #include "abs_sync.h"
 #include "abs_show_reader.h"
@@ -1013,13 +1014,7 @@ void audiobookshelf_episode_progress_wake(void) {
 	pthread_mutex_unlock(&progress_lock);
 }
 
-static bool progress_online(void) {
-#ifdef HOST_BUILD
-	return true;
-#else
-	return wifi_get_enabled();
-#endif
-}
+static bool progress_online(void) { return network_ready(); }
 
 static void progress_publish(const char *file, audiobookshelf_sync_status_t status) {
 	pthread_mutex_lock(&progress_lock);
@@ -1580,7 +1575,7 @@ bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *
 		index.remote = got_snapshot;
 		if (!http_op_cancelled(op)) audiobookdb_episode_states(auth->server, owner, rows[0].show_id, apply_episode_state, &index);
 		free(index.rows);
-		return true;
+		return got_snapshot;
 	}
 	for (int i = 0; i < count && !http_op_cancelled(op); i++) {
 		abs_episode_manifest_t id = {0};
@@ -1594,12 +1589,12 @@ bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *
 			rows[i].in_progress = !s.finished && s.seconds > 0;
 		}
 	}
-	return true;
+	return got_snapshot;
 }
 
-static bool podcast_fetch_json(const abs_auth_snapshot_t *auth, const char *path, char **body, json_doc_t *doc) {
+static bool podcast_fetch_json(const abs_auth_snapshot_t *auth, const char *path, char **body, json_doc_t *doc, http_op_t *op) {
 	if (!auth || !auth->token[0] ||
-		!api_request_with(auth->server, auth->token, path, NULL, body, ABS_TIMEOUT_SECS, NULL, NULL)) return false;
+		!api_request_with(auth->server, auth->token, path, NULL, body, ABS_TIMEOUT_SECS, NULL, op)) return false;
 	if (http_last_truncated() || !*body || !json_parse(*body, doc)) {
 		set_error("Audiobookshelf returned invalid or oversized podcast data.");
 		return false;
@@ -1608,7 +1603,7 @@ static bool podcast_fetch_json(const abs_auth_snapshot_t *auth, const char *path
 }
 
 int audiobookshelf_podcast_shows(const abs_auth_snapshot_t *auth, const char *library,
-	const char *search, int page, int order, audiobookshelf_item_t *out, int cap, bool *more) {
+	const char *search, int page, int order, audiobookshelf_item_t *out, int cap, bool *more, http_op_t *op) {
 	if (!abs_segment(library) || !out || !more || page < 0 || cap < 1 || cap > ABS_SEARCH_DISPLAY_LIMIT ||
 		(search && strnlen(search, ABS_NAME_MAX) >= ABS_NAME_MAX)) return -1;
 	*more = false;
@@ -1626,7 +1621,7 @@ int audiobookshelf_podcast_shows(const abs_auth_snapshot_t *auth, const char *li
 	}
 	char *body = NULL;
 	json_doc_t doc;
-	if (!podcast_fetch_json(auth, path, &body, &doc)) { free(body); return -1; }
+	if (!podcast_fetch_json(auth, path, &body, &doc, op)) { free(body); return -1; }
 	int root = json_root(&doc);
 	int array = json_get(&doc, root, searching ? "podcast" : "results");
 	if (array < 0 || doc.toks[array].type != JSON_ARRAY) {
@@ -1766,7 +1761,7 @@ int audiobookshelf_recent_heard(const abs_auth_snapshot_t *auth, const char *own
 }
 
 int audiobookshelf_latest_episodes(const abs_auth_snapshot_t *auth, const char *library,
-	int page, abs_episode_row_t *out, int cap, bool *more) {
+	int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op) {
 	if (!abs_segment(library) || !out || !more || page < 0 || cap < 1 || cap > ABS_PAGE_LIMIT) return -1;
 	*more = false;
 	char id[ABS_ID_MAX * 3], path[ABS_ID_MAX * 3 + 80];
@@ -1780,7 +1775,7 @@ int audiobookshelf_latest_episodes(const abs_auth_snapshot_t *auth, const char *
 			snprintf(path, sizeof(path), "/api/libraries/%s/recent-episodes?limit=%d&page=%d", id, limit, page * split + part);
 			char *body = NULL;
 			json_doc_t doc;
-			if (!podcast_fetch_json(auth, path, &body, &doc)) {
+			if (!podcast_fetch_json(auth, path, &body, &doc, op)) {
 				oversized = body && http_last_truncated();
 				free(body);
 				if (oversized) break;
@@ -1824,9 +1819,10 @@ static int read_show_bytes(void *user, void *buf, int cap) {
 }
 
 int audiobookshelf_show_episodes(const abs_auth_snapshot_t *auth, const char *show,
-	http_op_t *op, abs_episode_row_t **out) {
+	http_op_t *op, abs_episode_row_t **out, int *status_out) {
 	if (!out) return -1;
 	*out = NULL;
+	if (status_out) *status_out = 0;
 	if (!auth || !auth->token[0] || !abs_segment(show)) return -1;
 	char encoded[ABS_ID_MAX * 3], url[ABS_URL_MAX], headers[ABS_TOKEN_MAX + 64];
 	http_url_encode(show, encoded, sizeof(encoded));
@@ -1844,11 +1840,10 @@ int audiobookshelf_show_episodes(const abs_auth_snapshot_t *auth, const char *sh
 	} else if (status >= 400) error_from_response(status, NULL);
 	else set_error("Could not load this Audiobookshelf show.");
 	memset(headers, 0, sizeof(headers));
+	if (status_out) *status_out = status;
 	return count;
 }
 
-// One server items page into the caller's bounded array. `total` is the
-// server's overall count for the current sort/filter (§10.1 page controls).
 static int abs_read_items_page(const char *body, audiobookshelf_item_t *out, int max,
 							   int *total_out, const char *invalid_error) {
 	json_doc_t doc;

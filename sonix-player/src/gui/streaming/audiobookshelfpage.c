@@ -7,11 +7,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "abslist.h"
+#include "abs_nav_cache.h"
+#include "src/system/net/network_ready.h"
 #include "audiobookshelfqueue.h"
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/library/audiobooks.h"
@@ -21,6 +22,7 @@
 #include "src/gui/nowplaying/coverloader.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/confirm.h"
+#include "src/gui/shell/download_progress.h"
 #include "src/gui/shell/keyboard.h"
 #include "src/gui/shell/popover.h"
 #include "src/gui/shell/settingsrow.h"
@@ -35,7 +37,10 @@
 #include "src/system/net/wifi.h"
 #include "src/system/playback/audiobook.h"
 #include "src/system/playback/device_state.h"
+#include "src/system/streaming/abs_episode_bulk.h"
+#include "src/system/streaming/abs_episode_cleanup.h"
 #include "src/system/streaming/abs_episode_stream.h"
+#include "src/system/streaming/abs_local_match.h"
 #include "src/system/streaming/abs_show_reader.h"
 #include "src/system/library/description.h"
 #include "src/system/streaming/abs_cover.h"
@@ -46,13 +51,12 @@
 #include <ctype.h>
 
 #define ABS_LIBRARY_MAX 16
-#define LOCAL_MATCH_WINDOW 8
 
 lv_obj_t *audiobookshelf_screen;
 
 static gui_config_t *config;
 static lv_obj_t *content;
-static lv_obj_t *page_title;
+static lv_obj_t *page_title, *pod_bulk_button;
 static lv_obj_t *search_screen, *search_field;
 static keyboard_t *search_keyboard;
 static char search_query[ABS_NAME_MAX];
@@ -78,25 +82,6 @@ static bool selected_finished;
 static double selected_duration;
 static char filter_title[ABS_NAME_MAX]; // display name of the active filter value
 
-// ---------------------------------------------------------------------------
-// §10.2 query state and result ownership.
-//
-// The browse query is an immutable value: every UI change (sort, direction,
-// filter, library, search, page) constructs a fresh abs_browse_query_t with
-// the page reset that change requires, and the job carries its own copy --
-// nothing shares a mutable query string with the worker. browse_query is what
-// was last requested on the GUI thread; the displayed page is that request's
-// generation.
-//
-// The results are one generation-owned heap page. submit() releases the
-// visible page before the worker allocates its replacement, so a browse page
-// and a search response are never both alive (§10.2); the worker publishes
-// its buffer only when its generation still matches and frees its own buffer
-// otherwise. GUI reads of the published page happen on the GUI thread after
-// the job_done_async publish ordering, and later taps are gated by `busy` --
-// the same §11.4 discipline the static arrays before it used, with the heap
-// page living only for the page it was loaded for.
-// ---------------------------------------------------------------------------
 static abs_browse_query_t browse_query;
 typedef struct {
 	audiobookshelf_item_t items[2][ABS_HOME_PER_SHELF];
@@ -144,7 +129,7 @@ static void clear_podcasts(void);
 static void pod_downloads_cb(lv_event_t *e);
 
 typedef enum { JOB_NONE = 0, JOB_TEST, JOB_LIBRARIES, JOB_BROWSE, JOB_SEARCH, JOB_GROUPS, JOB_LINK, JOB_DETAIL, JOB_HOME,
-	JOB_POD_SHOWS, JOB_POD_LATEST, JOB_POD_EPISODES, JOB_POD_DOWNLOADS, JOB_POD_LOCAL_SHOW, JOB_POD_DETAIL, JOB_POD_ENQUEUE, JOB_POD_REMOVE, JOB_POD_PLAY, JOB_POD_REMOVE_PLAN } job_kind_t;
+	JOB_POD_SHOWS, JOB_POD_LATEST, JOB_POD_EPISODES, JOB_POD_DOWNLOADS, JOB_POD_LOCAL_SHOW, JOB_POD_DETAIL, JOB_POD_ENQUEUE, JOB_POD_REMOVE, JOB_POD_PLAY, JOB_POD_REMOVE_PLAN, JOB_POD_BULK_DOWNLOAD } job_kind_t;
 typedef struct {
 	job_kind_t kind;
 	uint32_t generation; // browse generation at submit time (§11.4)
@@ -164,7 +149,7 @@ typedef struct {
 	char title[ABS_NAME_MAX];
 	char episode_id[ABS_ID_MAX];
 	int page;
-	bool finished_only;
+	bool finished_only, background;
 	bool pod_local_only;
 	bool pod_keep_playing;
 	char next_episode_id[ABS_ID_MAX], next_title[ABS_NAME_MAX];
@@ -193,7 +178,7 @@ static view_t pod_detail_from;
 static http_op_t pod_show_op;
 static char pod_local_path[SONIX_LINKED_PATH_MAX];
 static abs_download_state_t pod_download_state = ABS_DL_STATE_COUNT;
-static lv_obj_t *pod_download_status_label, *pod_download_bar;
+static lv_obj_t *pod_download_status_label, *pod_download_ring;
 static unsigned pod_list_download_revision;
 static bool pod_list_wifi;
 static char pod_cover_path[ABS_COVER_PATH_MAX];
@@ -213,12 +198,7 @@ static struct {
 static bool pod_played;
 static void run_loading(const job_t *job);
 
-// Job queue and browse generation, all under job_lock (§11.4). Every submitted
-// job AND every profile switch advances the generation: a completion that lands
-// after something newer was requested is stale and must not repaint this page
-// with another profile's data (the spec's own discard mechanism). The queue
-// holds one slot -- the newest browse intent replaces an older queued one, so a
-// switch during an in-flight request queues its reload instead of dropping it.
+// The newest request owns the visible generation.
 static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t job_cond = PTHREAD_COND_INITIALIZER;
 static job_t pending;
@@ -227,12 +207,9 @@ static bool worker_started;
 static bool busy; // a request is in flight or queued (GUI-thread view)
 static uint32_t browse_generation = 0;
 
-// The last completed job. The worker publishes it under job_lock and only
-// job_done_async on the GUI thread reads it -- that pair, not the fields
-// themselves, is the synchronization (§11.4: no unsynchronized shared writes).
 typedef struct {
 	job_kind_t kind;
-	bool ok;
+	bool ok, background;
 	uint32_t generation;
 	char error[256];
 	// §9.2 JOB_DETAIL handoff: the worker-owned detail model travels once,
@@ -240,6 +217,8 @@ typedef struct {
 	// here, screen-left in the detail module). Other jobs never set it.
 	audiobookshelf_detail_t *payload;
 	home_t *home;
+	audiobookshelf_library_t *found_libraries;
+	int found_count;
 	audiobookshelf_item_t *pod_shows;
 	abs_episode_row_t *pod_episodes;
 	abs_episode_t *pod_detail;
@@ -259,32 +238,29 @@ typedef struct {
 	// the hashed cache name carries no credential by construction (§9.3).
 	char cover_path[1280];
 } job_result_t;
-static job_result_t result;
 
-// ---------------------------------------------------------------------------
-// §8.5 line 587: the follow-up scan on per-job completion. A low-rate watcher
-// on the queue's busy bit re-counts the "Downloads" badge at every busy/idle
-// crossing and at any enqueue this page makes, and — when a DONE row still
-// has its resume import pending — starts the Audiobooks scan whose completion
-// notification drives the import coordinator (§8.3 line 556). The watcher
-// owns no queue state: the heap snapshot it takes at a crossing is dropped
-// immediately, so the page's steady cost is one bool and an int.
-// ---------------------------------------------------------------------------
+static size_t pod_cache_row_size(job_kind_t kind) {
+	return kind == JOB_POD_SHOWS ? sizeof(audiobookshelf_item_t) :
+		kind == JOB_POD_LATEST || kind == JOB_POD_EPISODES ? sizeof(abs_episode_row_t) : 0;
+}
+
+static abs_nav_key_t pod_key(const job_t *job) {
+	abs_nav_key_t key = {.kind = job->kind, .page = job->page, .card = abs_download_card_generation(),
+		.order = job->kind == JOB_POD_SHOWS ? job->podcast_order : 0,
+		.filter = job->kind == JOB_POD_LATEST ? job->podcast_filter : 0};
+	strcpy(key.profile, job->profile_id);
+	strcpy(key.library, job->library_id);
+	strcpy(key.item, job->id);
+	strcpy(key.search, job->text);
+	return key;
+}
+
 static lv_timer_t *queue_watch_timer;
 static bool queue_watch_busy;
 static int downloads_badge;
 static bool downloads_badge_dirty;
 
-static bool wifi_connected(void) {
-#ifdef HOST_BUILD
-	return true;
-#else
-	// Association snapshots and address ioctls both flap on some R1 builds
-	// while the link is already carrying traffic. Only block a request when the
-	// user has actually switched Wi-Fi off; the HTTP result is authoritative.
-	return wifi_get_enabled();
-#endif
-}
+static bool wifi_connected(void) { return network_ready(); }
 
 static void show_note(const char *message) {
 	lv_obj_t *note = lv_label_create(content);
@@ -310,22 +286,16 @@ static void show_note_text(const char *text) {
 	lv_obj_set_style_pad_ver(note, 22, 0);
 }
 
-// The shared half of every "the browsing session changed" path (§11.4): a
-// profile switch, a newly added active profile, or the last one removed. The
-// generation bump happens before the clear so an in-flight result from the old
-// profile is stale by the time it lands: job_done_async discards it instead of
-// repainting this page with another server's data (and a tap on a stale row
-// could never send that item id to the active server). Queue jobs and manifests
-// are untouched -- they resolve their own credentials.
 static void clear_browse_state(void) {
 	pthread_mutex_lock(&job_lock);
 	browse_generation++; // invalidate every in-flight or queued old-profile result
+	busy = have_pending = false;
 	view = VIEW_LIBRARIES;
 	free(home);
 	home = NULL;
 	detail_from_home = false;
 	library_count = 0;
-	// §10.2 result ownership: the visible page is released with the session.
+	abs_nav_cache_clear();
 	free(page_items);
 	page_items = NULL;
 	page_count = page_total = 0;
@@ -348,9 +318,7 @@ static void clear_browse_state(void) {
 	pthread_mutex_unlock(&job_lock);
 }
 
-// A profile was selected in the picker and the store has already persisted it:
-// clear remote state and load the newly active profile's libraries. The reload
-// queues behind any in-flight job rather than being dropped while busy.
+// Profile changes invalidate all account-scoped pages.
 static void profile_selected_cb(void *user) {
 	(void)user;
 	clear_browse_state();
@@ -360,13 +328,11 @@ static void profile_selected_cb(void *user) {
 	run_loading(&job);
 }
 
-// The editor saved an edit to the ACTIVE profile -- possibly with a new token:
-// check it against GET /api/libraries while the editor stays up (§11.4). On
-// success job_done_async steps back from the editor and toasts; on failure the
-// error popup lands over the fields so the value can be corrected in place, as
-// the setup screen used to allow.
+// A credential edit invalidates cached rows before validation.
 static void validate_profile_cb(void *user) {
 	(void)user;
+	clear_browse_state();
+	if (!wifi_connected()) { gui_notify_popup("enable_wi_fi_first"); return; }
 	job_t job = {.kind = JOB_TEST};
 	run_loading(&job);
 }
@@ -389,9 +355,7 @@ static void open_profiles_cb(lv_event_t *e) {
 }
 
 
-// Active profile display for the ABS page's top row: name, falling back to
-// the normalized server for a nameless profile. Tokens are dropped as the
-// list copies come out of the store.
+// Display the profile name, or its normalized server if it has no name.
 static void top_row_label(char *out, size_t size) {
 	char active_id[ABS_PROFILE_ID_MAX];
 	if (!abs_profiles_active(active_id, sizeof(active_id))) {
@@ -411,24 +375,14 @@ static void top_row_label(char *out, size_t size) {
 	snprintf(out, size, "%s", audiobookshelf_server());
 }
 
-// Queues the next job, stamping it with a fresh generation. Never drops: when
-// one is already queued the newest browse intent replaces it (a second switch
-// supersedes the first), and an in-flight job simply runs to completion -- its
-// stale result is discarded on return (§11.4).
-//
-// §10.2: a new QUERY releases the visible page here, before the worker
-// allocates its replacement, so a browse page and a search response are never
-// both alive. Download/link/validation jobs do not change the query, so the
-// rows their dialog was confirmed for stay bound through the job -- the
-// linked-copy resume path reads the page again after the link completes.
-// Taps during any job stay gated by `busy`; LVGL labels already hold their
-// own copies of the text that was on screen.
+// Superseded jobs cannot publish into a newer navigation generation.
 static void submit(const job_t *job) {
 	job_t queued = *job;
 	bool releases_page = job->kind == JOB_BROWSE || job->kind == JOB_SEARCH ||
 						 job->kind == JOB_GROUPS;
 	pthread_mutex_lock(&job_lock);
 	queued.generation = ++browse_generation;
+	http_op_cancel(&pod_show_op); // A new browse takes priority over background cleanup.
 	if (releases_page) {
 		free(page_items);
 		page_items = NULL;
@@ -437,7 +391,7 @@ static void submit(const job_t *job) {
 	}
 	pending = queued;
 	have_pending = true;
-	busy = true;
+	busy = !job->background;
 	pthread_cond_signal(&job_cond);
 	pthread_mutex_unlock(&job_lock);
 }
@@ -450,13 +404,7 @@ static void run_loading(const job_t *job) {
 	submit(job);
 }
 
-// One watcher observation: re-count the badge, and when a DONE row still owes
-// its resume import, start the Audiobooks scan whose completion notification
-// runs the queue's per-row import coordinator (§8.3 line 556). A job that
-// finished while a scan was already running imports at that scan's
-// completion; a scan that started before the files existed re-covers it via
-// the coordinator's retry at the next completed scan. The snapshot is a
-// transient heap copy — taken, read, dropped.
+// A queue crossing schedules any pending resume import.
 static void queue_watch_observe(void) {
 	downloads_badge_dirty = false;
 	abs_download_snapshot_t snap = {0};
@@ -521,6 +469,8 @@ static void open_podcast_queue_cb(lv_event_t *e) {
 // The libraries view, the root of the chain: the profile row on top, one
 // Downloads row, then one row per book library.
 static void draw_libraries(void) {
+	lv_obj_set_hidden(pod_bulk_button, true);
+	settingsrow_title_corner_slots(page_title, config, 0);
 	view = VIEW_LIBRARIES;
 	books_list = NULL;
 	lv_label_set_text(page_title, tr("audiobookshelf"));
@@ -545,10 +495,7 @@ static void draw_libraries(void) {
 		lv_obj_set_style_text_font(server_value, &font_ui_20, 0);
 	}
 
-	// §8.5 line 594: one "Downloads" entry — a row on the library view, not a
-	// new top-level streaming tile. The value is the watcher's last count of
-	// unfinished jobs. The queue itself is card-local durable intent: the row
-	// opens it regardless of configuration or Wi-Fi.
+	// The queue is card-local and opens without a connection.
 	lv_obj_t *badge_value = NULL;
 	settingsrow_add(content, "abs_book_downloads", &badge_value, open_downloads_cb, NULL);
 	if (badge_value) {
@@ -570,12 +517,8 @@ static void draw_libraries(void) {
 		show_note("audiobookshelf_setup_note");
 		return;
 	}
-	if (!wifi_connected()) {
-		show_note("enable_wi_fi_first");
-		return;
-	}
 	if (library_count == 0) {
-		show_note("audiobookshelf_no_libraries");
+		show_note(wifi_connected() ? "audiobookshelf_no_libraries" : "enable_wi_fi_first");
 		return;
 	}
 	const char *types[] = {"book", "podcast"};
@@ -589,12 +532,10 @@ static void draw_libraries(void) {
 			settingsrow_name_lines(row, 2);
 		}
 	}
+	if (!wifi_connected()) show_note("enable_wi_fi_first");
 }
 
-// Fills a fresh browse query: title order in its §10.1 default direction,
-// page zero, no filter. Every query-changing UI path starts from the shape
-// this builds and applies its own change, which keeps the page-reset rules
-// uniform (§10.2).
+// A new library starts on the first unfiltered page.
 static bool browse_query_reset(void) {
 	return abs_browse_query_init(&browse_query, library_id, ABS_SORT_TITLE,
 								 ABS_FILTER_NONE, NULL, 0,
@@ -612,7 +553,7 @@ static void library_clicked_cb(lv_event_t *e) {
 		draw_podcasts();
 		return;
 	}
-	// A library change resets the whole query (§10.2), search mode included.
+	if (!wifi_connected()) { gui_notify_popup("enable_wi_fi_first"); return; }
 	if (!browse_query_reset()) return;
 	filter_title[0] = '\0';
 	free(home);
@@ -639,140 +580,7 @@ static void page_nav_cb(lv_event_t *e) {
 	run_loading(&job);
 }
 
-static void normalized_name(const char *input, char *out, size_t size) {
-	size_t written = 0;
-	for (const unsigned char *p = (const unsigned char *)input; p && *p && written + 1 < size; p++) {
-		if (*p >= 'A' && *p <= 'Z') out[written++] = (char)(*p - 'A' + 'a');
-		else if ((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9')) out[written++] = (char)*p;
-	}
-	out[written] = '\0';
-}
-
-static void normalized_book_title(const char *input, char *out, size_t size) {
-	char title[ABS_NAME_MAX];
-	snprintf(title, sizeof(title), "%s", input ? input : "");
-	size_t len = strlen(title);
-	while (len && isspace((unsigned char)title[len - 1])) title[--len] = '\0';
-
-	const char *extensions[] = {".mp3", ".m4b", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wav"};
-	for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); i++) {
-		size_t ext_len = strlen(extensions[i]);
-		if (len > ext_len && strcasecmp(title + len - ext_len, extensions[i]) == 0) {
-			title[len -= ext_len] = '\0';
-			break;
-		}
-	}
-
-	// Plex-style audiobook names commonly append a series marker and year to
-	// the album title. They are useful in filenames but are not part of the
-	// Audiobookshelf title used for matching.
-	for (;;) {
-		while (len && isspace((unsigned char)title[len - 1])) title[--len] = '\0';
-		if (len >= 2 && title[len - 1] == ']') {
-			char *open = strrchr(title, '[');
-			if (open) {
-				len = (size_t)(open - title);
-				title[len] = '\0';
-				continue;
-			}
-		}
-		if (len >= 6 && title[len - 1] == ')') {
-			char *open = strrchr(title, '(');
-			if (open && strlen(open) == 6 && isdigit((unsigned char)open[1]) &&
-				isdigit((unsigned char)open[2]) && isdigit((unsigned char)open[3]) &&
-				isdigit((unsigned char)open[4])) {
-				len = (size_t)(open - title);
-				title[len] = '\0';
-				continue;
-			}
-		}
-		break;
-	}
-	normalized_name(title, out, size);
-}
-
-typedef struct {
-	const audiobookshelf_item_t *remote;
-	char path[1280];
-	int matches;
-} local_match_t;
-
-typedef struct {
-	char paths[LOCAL_MATCH_WINDOW][1280];
-	int count;
-} local_window_t;
-
-static bool count_local_part(const char *path, const char *title, void *user);
-
-static bool collect_local_row(const char *name, const char *path, void *user) {
-	(void)name;
-	local_window_t *window = user;
-	if (window->count >= LOCAL_MATCH_WINDOW) return false;
-	snprintf(window->paths[window->count++], sizeof(window->paths[0]), "%s", path);
-	return true;
-}
-
-static void match_local_path(local_match_t *match, const char *path) {
-	char title[ABS_NAME_MAX], author[ABS_NAME_MAX];
-	char local_title[ABS_NAME_MAX], remote_title[ABS_NAME_MAX];
-	char local_author[ABS_NAME_MAX], remote_author[ABS_NAME_MAX];
-	if (!audiobookdb_book_info(path, title, sizeof(title), author, sizeof(author), NULL))
-		return;
-	normalized_book_title(title, local_title, sizeof(local_title));
-	normalized_book_title(match->remote->title, remote_title, sizeof(remote_title));
-	normalized_name(author, local_author, sizeof(local_author));
-	normalized_name(match->remote->author, remote_author, sizeof(remote_author));
-	bool title_matches = strcasecmp(title, match->remote->title) == 0 ||
-		(strlen(local_title) >= 8 && strcmp(local_title, remote_title) == 0);
-	if (!title_matches) return;
-	if (author[0] && match->remote->author[0]) {
-		bool author_matches = strcasecmp(author, match->remote->author) == 0 ||
-			(strlen(local_author) >= 4 && (strcmp(local_author, remote_author) == 0 ||
-			 strstr(remote_author, local_author) != NULL || strstr(local_author, remote_author) != NULL));
-		if (!author_matches) return;
-	}
-	int part_count = 0;
-	int parts = audiobookdb_is_folder_book(path)
-		? audiobookdb_parts_for_each(path, count_local_part, &part_count)
-		: 1;
-	if (match->remote->tracks > 0 && parts != match->remote->tracks) return;
-	match->matches++;
-	if (match->matches == 1) snprintf(match->path, sizeof(match->path), "%s", path);
-	else match->path[0] = '\0';
-}
-
-static bool count_local_part(const char *path, const char *title, void *user) {
-	(void)path;
-	(void)title;
-	int *count = user;
-	(*count)++;
-	return true;
-}
-
-static bool unique_local_match(const audiobookshelf_item_t *remote, char *path, size_t size) {
-	local_match_t match = {.remote = remote};
-	audiobookdb_index_t *index = audiobookdb_index_open(AUDIOBOOK_LIST_ALL, "", AUDIOBOOK_ORDER_NAME, false);
-	if (!index) return false;
-	int count = audiobookdb_index_count(index);
-	for (int offset = 0; offset < count; offset += LOCAL_MATCH_WINDOW) {
-		local_window_t window = {0};
-		audiobookdb_index_window(index, offset,
-								 count - offset > LOCAL_MATCH_WINDOW ? LOCAL_MATCH_WINDOW : count - offset,
-								 collect_local_row, &window);
-		for (int i = 0; i < window.count; i++) match_local_path(&match, window.paths[i]);
-	}
-	audiobookdb_index_close(index);
-	if (match.matches != 1 || !match.path[0]) return false;
-	snprintf(path, size, "%s", match.path);
-	return true;
-}
-
-// §8.5 line 587: download = queue. The confirm's OK enqueues durable intent
-// (§8.1) and opens the queue view — a single one-item queue is exactly the old
-// single-download behavior (same formats: files, sidecars, manifest), just
-// durable, resumable and cancellable. Enqueue deduplicates unfinished jobs by
-// identity, so a repeated tap on a queued book reopens its row instead of
-// double-queueing it. No modal: back stays free at every moment (line 468).
+// A confirmed book download opens its unique durable queue job.
 static void begin_download(void *user) {
 	(void)user;
 	if (!selected_id[0] || busy) return;
@@ -1452,6 +1260,33 @@ static void request_podcast(job_kind_t kind, int page, const char *episode) {
 	abs_profiles_active(job.profile_id, sizeof(job.profile_id));
 	pod_retry = job;
 	pod_error = false;
+	size_t row_size = pod_cache_row_size(kind);
+	if (row_size) {
+		abs_nav_key_t key = pod_key(&job);
+		abs_nav_page_t cached;
+		pthread_mutex_lock(&job_lock);
+		bool online = wifi_connected();
+		if (!online) { browse_generation++; have_pending = false; http_op_cancel(&pod_show_op); }
+		bool hit = abs_nav_cache_get(&key, row_size, &cached);
+		pthread_mutex_unlock(&job_lock);
+		if (hit) {
+			if (kind == JOB_POD_SHOWS) { free(pod_shows); pod_shows = cached.rows; pod_show_count = cached.count; }
+			else { free(pod_episodes); pod_episodes = cached.rows; pod_episode_count = cached.count; }
+			if (kind == JOB_POD_EPISODES) abs_episode_sort(pod_episodes, pod_episode_count, pod_episode_sort);
+			strcpy(pod_list_server, cached.server); strcpy(pod_list_owner, cached.owner);
+			pod_more = cached.more;
+			pod_page = page;
+			draw_podcasts();
+			if (online) { job.background = true; submit(&job); }
+			return;
+		}
+		if (!online) {
+			pod_error = true;
+			snprintf(pod_error_text, sizeof(pod_error_text), "%s", tr("podcast_offline_no_wifi"));
+			draw_podcasts();
+			return;
+		}
+	}
 	run_loading(&job);
 	draw_podcasts();
 }
@@ -1607,6 +1442,24 @@ static int pod_project_rows(void) {
 
 static const abs_episode_row_t *pod_row_at(int index) {
 	return index >= 0 && index < pod_visible ? &pod_episodes[pod_rows[index]] : NULL;
+}
+
+static void pod_bulk_confirm(void *user) {
+	(void)user;
+	if (busy || (view != VIEW_POD_EPISODES && view != VIEW_POD_LATEST)) return;
+	if (!wifi_connected()) { gui_notify_popup("podcast_offline_no_wifi"); return; }
+	job_t job = {.kind = JOB_POD_BULK_DOWNLOAD};
+	if (view == VIEW_POD_EPISODES) strcpy(job.id, pod_show_id);
+	strcpy(job.library_id, library_id);
+	abs_profiles_active(job.profile_id, sizeof(job.profile_id));
+	run_loading(&job);
+}
+
+static void pod_bulk_cb(lv_event_t *e) {
+	(void)e;
+	if (busy || pod_error || (view != VIEW_POD_EPISODES && view != VIEW_POD_LATEST)) return;
+	confirm_show("abs_podcast_bulk_download", view == VIEW_POD_EPISODES ? "abs_podcast_bulk_show" :
+		"abs_podcast_bulk_latest", "download", pod_bulk_confirm, NULL);
 }
 
 static bool pod_has_download(const abs_episode_row_t *episode);
@@ -1836,21 +1689,25 @@ static void pod_row_decorate(void *user, int index, int slot, lv_obj_t *image, l
 	}
 	const abs_episode_row_t *ep = pod_row_at(index);
 	pod_art_bind(ep, slot, image);
-	if (!ep) return;
+	lv_obj_t *ring = lv_obj_get_child(action, 1);
+	if (!ep) { download_progress_set(ring, DOWNLOAD_PROGRESS_HIDDEN); return; }
 	if (view == VIEW_POD_DOWNLOADS) {
 		lv_image_set_src(lv_obj_get_child(action, 0), &icon_ellipsis_vertical);
 		lv_obj_set_hidden(action, false);
 		lv_obj_set_clickable(action, true);
 		return;
 	}
-	abs_download_state_t state = abs_download_episode_state(pod_list_server, pod_list_owner, ep->show_id, ep->episode_id);
+	long long done, total;
+	abs_download_state_t state = abs_download_episode_status(pod_list_server, pod_list_owner, ep->show_id, ep->episode_id, &done, &total);
 	bool saved = pod_has_download(ep);
 	const char *status = pod_download_label(state);
-	// A downloaded episode is a status, not another download action.
-	const lv_image_dsc_t *src = saved ? &icon_check_small :
-		(state == ABS_DL_DOWNLOADING || state == ABS_DL_FETCHING || state == ABS_DL_FINALIZING) ? &icon_loader_small :
-		status ? &icon_list_queue : &icon_download;
-	lv_image_set_src(lv_obj_get_child(action, 0), src);
+	int progress = saved ? DOWNLOAD_PROGRESS_HIDDEN : state == ABS_DL_DOWNLOADING ? download_progress_percent(done, total) :
+		state == ABS_DL_FINALIZING ? 99 : state == ABS_DL_FETCHING ? DOWNLOAD_PROGRESS_UNKNOWN : DOWNLOAD_PROGRESS_HIDDEN;
+	if (!ring && progress != DOWNLOAD_PROGRESS_HIDDEN) lv_obj_center(ring = download_progress_create(action, 28));
+	download_progress_set(ring, progress);
+	lv_obj_t *icon = lv_obj_get_child(action, 0);
+	lv_obj_set_hidden(icon, progress != DOWNLOAD_PROGRESS_HIDDEN);
+	if (progress == DOWNLOAD_PROGRESS_HIDDEN) lv_image_set_src(icon, saved ? &icon_check_small : status ? &icon_list_queue : &icon_download);
 	lv_obj_set_hidden(action, !saved && !status && !wifi_connected());
 	lv_obj_set_clickable(action, !saved && !status && pod_list_owner[0]);
 }
@@ -1861,20 +1718,14 @@ static abs_download_state_t pod_current_download(long long *done, long long *tot
 }
 
 static void pod_update_download_progress(long long done, long long total) {
-	if (!pod_download_status_label || !pod_download_bar) return;
+	if (!pod_download_status_label) return;
 	char label[192];
 	const char *downloading = tr("abs_queue_downloading");
-	if (total > 0) {
-		int percent = done <= 0 ? 0 : done >= total ? 99 : (int)(100.0 * done / total);
-		if (percent > 99) percent = 99; // Not complete until the file is verified.
-		snprintf(label, sizeof(label), "%s · %d%%", downloading, percent);
-		lv_bar_set_value(pod_download_bar, percent, LV_ANIM_OFF);
-	} else if (done >= 1024) {
-		snprintf(label, sizeof(label), "%s · %lld KiB", downloading, done / 1024);
-	} else {
-		snprintf(label, sizeof(label), "%s", downloading);
-	}
-	lv_obj_set_hidden(pod_download_bar, total <= 0);
+	int percent = download_progress_percent(done, total);
+	download_progress_set(pod_download_ring, percent);
+	if (percent >= 0) snprintf(label, sizeof(label), "%s · %d%%", downloading, percent);
+	else if (done >= 1024) snprintf(label, sizeof(label), "%s · %lld KiB", downloading, done / 1024);
+	else snprintf(label, sizeof(label), "%s", downloading);
 	if (strcmp(lv_label_get_text(pod_download_status_label), label))
 		lv_label_set_text(pod_download_status_label, label);
 }
@@ -2013,8 +1864,11 @@ static void pod_sort_menu(lv_event_t *e) {
 }
 
 static void draw_podcasts(void) {
+	bool bulk = !pod_error && (view == VIEW_POD_EPISODES || view == VIEW_POD_LATEST);
+	lv_obj_set_hidden(pod_bulk_button, !bulk);
+	settingsrow_title_corner_slots(page_title, config, bulk ? 1 : 0);
 	books_list = pod_list = NULL;
-	pod_download_status_label = pod_download_bar = NULL;
+	pod_download_status_label = pod_download_ring = NULL;
 	lv_obj_clean(content);
 	lv_label_set_text(page_title, library_name[0] ? library_name : tr("podcasts"));
 	if (view == VIEW_POD_HOME) {
@@ -2070,12 +1924,13 @@ static void draw_podcasts(void) {
 				const char *status = pod_download_label(pod_download_state);
 				if (status) {
 					lv_obj_t *row = settingsrow_action(content, status, open_podcast_queue_cb, NULL);
-					if (pod_download_state == ABS_DL_DOWNLOADING) {
+					if (pod_download_state == ABS_DL_DOWNLOADING || pod_download_state == ABS_DL_FETCHING || pod_download_state == ABS_DL_FINALIZING) {
 						pod_download_status_label = settingsrow_name_label(row);
-						pod_download_bar = lv_bar_create(content);
-						lv_obj_set_size(pod_download_bar, lv_pct(100), 6);
-						lv_obj_add_style(pod_download_bar, &theme_style_accent_bg, LV_PART_INDICATOR);
-						pod_update_download_progress(done, total);
+						lv_obj_set_width(pod_download_status_label, lv_pct(85));
+						pod_download_ring = download_progress_create(row, 32);
+						lv_obj_align(pod_download_ring, LV_ALIGN_RIGHT_MID, 0, 0);
+						if (pod_download_state == ABS_DL_DOWNLOADING) pod_update_download_progress(done, total);
+						else download_progress_set(pod_download_ring, pod_download_state == ABS_DL_FINALIZING ? 99 : DOWNLOAD_PROGRESS_UNKNOWN);
 					}
 				} else if (online) settingsrow_action(content, "podcast_download", pod_enqueue_cb, NULL);
 			}
@@ -2161,6 +2016,8 @@ static bool back_guard(void) {
 		pthread_mutex_unlock(&job_lock);
 		pod_error = false;
 		if (busy && pod_retry.kind == JOB_POD_PLAY) abs_episode_stream_cancel();
+		busy = false;
+		toast_busy_end();
 		if (view == VIEW_POD_HOME || view == VIEW_POD_DOWNLOADS) { clear_podcasts(); draw_libraries(); return true; }
 		if (view == VIEW_POD_DETAIL) {
 			free(pod_detail); pod_detail = NULL;
@@ -2219,7 +2076,9 @@ static bool back_guard(void) {
 	if (view == VIEW_HOME && busy) {
 		pthread_mutex_lock(&job_lock);
 		browse_generation++;
+		busy = false;
 		pthread_mutex_unlock(&job_lock);
+		toast_busy_end();
 	}
 	if (view != VIEW_HOME) return false;
 	draw_libraries();
@@ -2227,26 +2086,15 @@ static bool back_guard(void) {
 }
 
 static void job_done_async(void *user) {
-	(void)user;
-	job_result_t done;
-	bool more, stale;
+	job_result_t done = *(job_result_t *)user;
+	free(user);
 	pthread_mutex_lock(&job_lock);
-	done = result; // published by the worker under this lock (§11.4)
-	result.payload = NULL; // the payload is consumed HERE, on the GUI thread
-	more = have_pending; // a queued job follows: keep the busy state up for it
-	busy = more;
-	stale = done.generation != browse_generation;
+	bool stale = done.generation != browse_generation;
+	if (!stale) busy = have_pending && !pending.background;
 	pthread_mutex_unlock(&job_lock);
-	if (!more) toast_busy_end();
+	if (!stale && !busy) toast_busy_end();
 
-	// §11.4: a completion that landed after something newer was requested -- a
-	// profile switch or a superseding request -- is stale. Its data belongs to
-	// another profile's session and must not repaint this page (a tap on such a
-	// row would send the old server's item id to the active one). The local
-	// link is different: its confirm belonged to it, and the book it linked
-	// belongs to its own server whatever is now active -- the completion toast
-	// runs even when stale (its resume import happened in the worker).
-	// §9.3: a stale detail's model dies right here either way.
+	// A stale result cannot repaint another profile or view.
 	if (stale && done.kind != JOB_LINK) {
 		audiobookshelf_detail_free(done.payload);
 		free(done.home);
@@ -2254,11 +2102,30 @@ static void job_done_async(void *user) {
 		free(done.pod_episodes);
 		free(done.pod_detail);
 		free(done.removal.episodes);
-		if (view >= VIEW_POD_HOME && !more && lv_screen_active() == audiobookshelf_screen) draw_podcasts();
+		free(done.found_libraries);
 		return;
 	}
-
+	if (done.background && !done.ok) { free(done.pod_shows); free(done.pod_episodes); return; }
+	if (done.found_libraries) {
+		memcpy(libraries, done.found_libraries, (size_t)done.found_count * sizeof(*libraries));
+		library_count = done.found_count;
+		free(done.found_libraries);
+	}
 	if (done.kind >= JOB_POD_SHOWS) {
+		if (done.kind == JOB_POD_BULK_DOWNLOAD) {
+			if (done.pod_count > 0) downloads_badge_dirty = true;
+			if (lv_screen_active() == audiobookshelf_screen) {
+				char message[192];
+				if (done.ok && !done.pod_count) gui_notify_popup("abs_podcast_bulk_none");
+				else {
+					snprintf(message, sizeof(message), tr(done.ok ? "abs_podcast_bulk_queued" :
+						"abs_podcast_bulk_incomplete"), done.pod_count);
+					gui_notify_popup(message);
+				}
+				if (pod_list) abs_list_refresh(pod_list);
+			}
+			return;
+		}
 		if (done.kind == JOB_POD_REMOVE_PLAN) {
 			free(pod_removal.episodes);
 			pod_removal = done.removal;
@@ -2326,12 +2193,16 @@ static void job_done_async(void *user) {
 			}
 			if (done.kind < JOB_POD_DETAIL) {
 				pod_more = done.pod_more;
-				pod_page = done.pod_page;
+				if (!done.background || done.kind != JOB_POD_EPISODES) pod_page = done.pod_page;
 			}
 		} else {
 			free(done.pod_shows); free(done.pod_episodes); free(done.pod_detail);
 		}
-		if (lv_screen_active() == audiobookshelf_screen && view >= VIEW_POD_HOME) draw_podcasts();
+		if (lv_screen_active() == audiobookshelf_screen && view >= VIEW_POD_HOME) {
+			int scroll = lv_obj_get_scroll_y(content);
+			draw_podcasts();
+			if (done.background) lv_obj_scroll_to_y(content, scroll, LV_ANIM_OFF);
+		}
 		return;
 	}
 
@@ -2365,7 +2236,7 @@ static void job_done_async(void *user) {
 		draw_libraries();
 		break;
 	case JOB_LIBRARIES:
-		draw_libraries();
+		if (view == VIEW_LIBRARIES) draw_libraries();
 		break;
 	case JOB_HOME:
 		free(home);
@@ -2425,6 +2296,13 @@ static void publish_page(audiobookshelf_item_t *buffer, int count, int total, bo
 	pthread_mutex_unlock(&job_lock);
 }
 
+static void pod_covers_ready(void *user) {
+	pthread_mutex_lock(&job_lock);
+	bool current = (uint32_t)(uintptr_t)user == browse_generation;
+	pthread_mutex_unlock(&job_lock);
+	if (current && !busy && pod_list && lv_screen_active() == audiobookshelf_screen) abs_list_refresh(pod_list);
+}
+
 static void *worker_main(void *user) {
 	(void)user;
 	thread_be_background("audiobookshelf");
@@ -2435,32 +2313,24 @@ static void *worker_main(void *user) {
 		have_pending = false;
 		pthread_mutex_unlock(&job_lock);
 
-		// The network calls below run unlocked. Every GUI reader of the
-		// published page either runs after this job's publish (ordered
-		// through job_lock by job_done_async) or is gated on `busy`, which
-		// stays set until then. What the lock still owns is what the
-		// profile-switch clear touches -- counts, flags and the pointer swaps
-		// -- so a switch can never interleave with them (§11.4: no
-		// unsynchronized shared-field writes).
-		job_result_t done = {.kind = job.kind, .ok = false, .generation = job.generation};
+		// Network calls run unlocked; the result is published under job_lock.
+		job_result_t done = {.kind = job.kind, .background = job.background, .generation = job.generation};
+		abs_nav_key_t key = pod_key(&job);
 		char dl_resume_file[1280] = "";
 		double dl_seconds = 0;
 		bool dl_finished = false;
 		long long dl_updated_ms = 0;
 		char dl_server[512] = "";
 		abs_auth_snapshot_t keep_auth = {0};
+		char cover_ids[ABS_COVER_FILES_MAX][ABS_ID_MAX];
+		int cover_count = 0;
 
 		if (job.kind == JOB_TEST || job.kind == JOB_LIBRARIES) {
-			audiobookshelf_library_t found[ABS_LIBRARY_MAX];
-			int count = audiobookshelf_libraries(found, ABS_LIBRARY_MAX);
-			if (count >= 0) {
-				pthread_mutex_lock(&job_lock);
-				if (job.generation == browse_generation) {
-					memcpy(libraries, found, (size_t)count * sizeof(*found));
-					library_count = count;
-				}
-				pthread_mutex_unlock(&job_lock);
-				done.ok = true;
+			done.found_libraries = wifi_connected() ? calloc(ABS_LIBRARY_MAX, sizeof(*libraries)) : NULL;
+			if (done.found_libraries) {
+				done.found_count = audiobookshelf_libraries(done.found_libraries, ABS_LIBRARY_MAX);
+				done.ok = done.found_count >= 0;
+				if (!done.ok) { free(done.found_libraries); done.found_libraries = NULL; }
 			}
 		} else if (job.kind >= JOB_POD_SHOWS) {
 			abs_auth_snapshot_t auth;
@@ -2489,15 +2359,12 @@ static void *worker_main(void *user) {
 					int cap = job.text[0] ? ABS_SEARCH_DISPLAY_LIMIT : ABS_PAGE_LIMIT;
 					done.pod_shows = calloc((size_t)cap, sizeof(*done.pod_shows));
 					if (done.pod_shows) count = audiobookshelf_podcast_shows(&auth, job.id,
-						job.text, job.page, job.podcast_order, done.pod_shows, cap, &done.pod_more);
+						job.text, job.page, job.podcast_order, done.pod_shows, cap, &done.pod_more, &pod_show_op);
 					if (count > 0 && verified_owner) {
 						audiobookshelf_podcast_unheard(&auth, owner, done.pod_shows, count, &pod_show_op);
 						strcpy(done.pod_list_server, auth.server);
 						strcpy(done.pod_list_owner, owner);
-						for (int i = 0; i < count && i < ABS_COVER_FILES_MAX && !http_op_cancelled(&pod_show_op); i++) {
-							char cover[ABS_COVER_PATH_MAX];
-							abs_cover_fetch_shelf_op(&auth, done.pod_shows[i].id, &pod_show_op, cover, sizeof(cover));
-						}
+						for (int i = 0; i < count && i < ABS_COVER_FILES_MAX; i++) strcpy(cover_ids[cover_count++], done.pod_shows[i].id);
 					}
 				} else if (current && online && job.kind == JOB_POD_LATEST) {
 					done.pod_episodes = calloc(ABS_PAGE_LIMIT, sizeof(*done.pod_episodes));
@@ -2505,9 +2372,9 @@ static void *worker_main(void *user) {
 						? audiobookshelf_recent_heard(&auth, owner, job.id, job.page, done.pod_episodes,
 							ABS_PAGE_LIMIT, &done.pod_more, &pod_show_op)
 						: audiobookshelf_latest_episodes(&auth, job.id,
-							job.page, done.pod_episodes, ABS_PAGE_LIMIT, &done.pod_more);
+							job.page, done.pod_episodes, ABS_PAGE_LIMIT, &done.pod_more, &pod_show_op);
 				} else if (current && online && job.kind == JOB_POD_EPISODES) {
-					count = audiobookshelf_show_episodes(&auth, job.id, &pod_show_op, &done.pod_episodes);
+					count = audiobookshelf_show_episodes(&auth, job.id, &pod_show_op, &done.pod_episodes, NULL);
 				} else if (current && (job.kind == JOB_POD_DOWNLOADS || job.kind == JOB_POD_LOCAL_SHOW)) {
 					done.pod_episodes = calloc(ABS_PAGE_LIMIT, sizeof(*done.pod_episodes));
 					if (done.pod_episodes) count = !owner[0] ? 0 : abs_episode_download_list(auth.server, owner,
@@ -2552,6 +2419,8 @@ static void *worker_main(void *user) {
 						description_from_html(done.pod_detail->description, strlen(done.pod_detail->description), plain, sizeof(plain));
 						strcpy(done.pod_detail->description, plain);
 					}
+				} else if (current && verified_owner && job.kind == JOB_POD_BULK_DOWNLOAD) {
+					done.ok = abs_episode_queue_unfinished(&auth, owner, job.library_id, job.id, &pod_show_op, &done.pod_count);
 				} else if (current && online && owner[0] && job.kind == JOB_POD_ENQUEUE) {
 					abs_download_enqueue_t req = {.profile_id = auth.profile_id, .server = auth.server, .owner_id = owner,
 						.library_id = job.library_id, .destination = "", .item_id = job.id, .episode_id = job.episode_id,
@@ -2603,21 +2472,21 @@ static void *worker_main(void *user) {
 					snprintf(done.pod_list_server, sizeof(done.pod_list_server), "%s", auth.server);
 					snprintf(done.pod_list_owner, sizeof(done.pod_list_owner), "%s", owner);
 					if (verified_owner && (job.kind == JOB_POD_EPISODES || job.kind == JOB_POD_LATEST)) {
-						const char *shows[ABS_COVER_FILES_MAX];
-						int n = 0, first = job.kind == JOB_POD_EPISODES ? job.page * ABS_PAGE_LIMIT : 0;
-						for (int i = first; i < count && n < ABS_COVER_FILES_MAX && !http_op_cancelled(&pod_show_op); i++) {
+						for (int i = 0; i < count && cover_count < ABS_COVER_FILES_MAX; i++) {
 							const char *show = done.pod_episodes[i].show_id;
-							bool seen = false;
-							for (int j = 0; j < n; j++) if (!strcmp(shows[j], show)) { seen = true; break; }
-							if (!show[0] || seen) continue;
-							shows[n++] = show;
-							char cover[ABS_COVER_PATH_MAX];
-							abs_cover_fetch_shelf_op(&auth, show, &pod_show_op, cover, sizeof(cover));
+							int j = 0;
+							while (j < cover_count && strcmp(cover_ids[j], show)) j++;
+							if (show[0] && j == cover_count) strcpy(cover_ids[cover_count++], show);
 						}
 					}
 				}
-				done.ok = count >= 0;
-				done.pod_count = count;
+				if (count >= 0 && verified_owner && pod_cache_row_size(job.kind)) {
+					keep_auth = auth;
+					strcpy(done.pod_list_owner, owner);
+					strcpy(done.pod_list_server, auth.server);
+				}
+				if (job.kind != JOB_POD_BULK_DOWNLOAD) done.ok = count >= 0;
+				if (job.kind != JOB_POD_BULK_DOWNLOAD) done.pod_count = count;
 				done.pod_page = job.page;
 				abs_profiles_snapshot_wipe(&auth);
 			}
@@ -2716,7 +2585,7 @@ static void *worker_main(void *user) {
 				// same-server linked copy plays, an other-server one never
 				// links or plays, everything else links or downloads.
 				char local[1280] = "";
-				if (unique_local_match(&detail->item, local, sizeof(local))) {
+				if (abs_unique_local_match(&detail->item, local, sizeof(local))) {
 					if (audiobookshelf_local_linked(local, detail->item.id)) {
 						done.local = ABS_DETAIL_LOCAL_PLAY;
 					} else if (audiobookshelf_local_owned_elsewhere(local)) {
@@ -2793,18 +2662,32 @@ static void *worker_main(void *user) {
 		if (!done.ok && !done.error[0])
 			snprintf(done.error, sizeof(done.error), "%s", audiobookshelf_last_error());
 
-		// One locked handoff to the GUI thread: the result. The 0.5.x
-		// downloaded_* singleton handoff is gone: downloads are queue jobs
-		// whose rows carry their own resume values (imported per-row by the
-		// scan-completion coordinator), and the link's own import happened
-		// above, in this worker.
-		pthread_mutex_lock(&job_lock);
-		result = done;
-		pthread_mutex_unlock(&job_lock);
-		bool delivered = gui_post(job_done_async, NULL);
-		// Publish the playable path before touching the persistent download queue.
-		// A slow card must not hold up the decoder while it commits optional preloads.
-		if (delivered && keep_auth.server[0]) {
+		if (done.ok && keep_auth.token[0] && pod_cache_row_size(job.kind)) {
+			abs_nav_page_t snapshot = {.rows = job.kind == JOB_POD_SHOWS ? (void *)done.pod_shows : done.pod_episodes,
+				.count = done.pod_count, .more = done.pod_more};
+			strcpy(snapshot.server, done.pod_list_server); strcpy(snapshot.owner, done.pod_list_owner);
+			pthread_mutex_lock(&job_lock);
+			if (job.generation == browse_generation) abs_nav_cache_put(&key, pod_cache_row_size(job.kind), &snapshot);
+			pthread_mutex_unlock(&job_lock);
+		}
+		job_result_t *payload = malloc(sizeof(*payload));
+		if (payload) *payload = done;
+		bool delivered = payload && gui_post(job_done_async, payload);
+		if (!delivered) {
+			free(payload); free(done.found_libraries); free(done.home);
+			free(done.pod_shows); free(done.pod_episodes); free(done.pod_detail); free(done.removal.episodes);
+			audiobookshelf_detail_free(done.payload);
+		}
+		if (delivered && keep_auth.token[0]) {
+			for (int i = 0; i < cover_count && wifi_connected() && !http_op_cancelled(&pod_show_op); i++) {
+				char cover[ABS_COVER_PATH_MAX];
+				abs_cover_fetch_shelf_op(&keep_auth, cover_ids[i], &pod_show_op, cover, sizeof(cover));
+			}
+			if (cover_count) gui_post(pod_covers_ready, (void *)(uintptr_t)job.generation);
+			if (!job.page && !job.text[0] && (job.kind == JOB_POD_SHOWS || job.kind == JOB_POD_LATEST) && wifi_connected())
+				abs_episode_cleanup_deleted(&keep_auth, done.pod_list_owner, &pod_show_op);
+		}
+		if (delivered && job.kind == JOB_POD_PLAY && keep_auth.server[0]) {
 			const char *episodes[] = {job.episode_id, job.next_episode_id};
 			const char *titles[] = {job.title, job.next_title};
 			for (int i = 0; i < 2 && episodes[i][0] && !http_op_cancelled(&pod_show_op); i++) {
@@ -2820,6 +2703,7 @@ static void *worker_main(void *user) {
 				}
 			}
 		}
+		abs_profiles_snapshot_wipe(&keep_auth);
 	}
 	return NULL;
 }
@@ -2855,12 +2739,10 @@ static void page_loaded_cb(lv_event_t *e) {
 		lv_obj_scroll_to_y(content, detail_scroll_y, LV_ANIM_OFF);
 		return;
 	}
-	if (!audiobookshelf_configured() || !wifi_connected()) {
-		draw_libraries();
-		return;
-	}
-	job_t job = {.kind = JOB_LIBRARIES};
-	run_loading(&job);
+	draw_libraries();
+	if (!audiobookshelf_configured() || !wifi_connected()) return;
+	job_t job = {.kind = JOB_LIBRARIES, .background = library_count > 0};
+	if (job.background) submit(&job); else run_loading(&job);
 }
 
 // The search field's shape: one line, card fill, caret styled for the keyboard.
@@ -2912,6 +2794,17 @@ void audiobookshelfpage_init(gui_config_t *cfg) {
 	audiobookshelf_screen = lv_obj_create(NULL);
 	content = settingsrow_page(audiobookshelf_screen, cfg, "audiobookshelf");
 	page_title = settingsrow_page_title(audiobookshelf_screen);
+	pod_bulk_button = lv_btn_create(audiobookshelf_screen);
+	lv_obj_set_size(pod_bulk_button, 56, 56);
+	lv_obj_set_style_bg_opa(pod_bulk_button, LV_OPA_TRANSP, 0);
+	lv_obj_set_style_border_width(pod_bulk_button, 0, 0);
+	lv_obj_set_style_shadow_width(pod_bulk_button, 0, 0);
+	lv_obj_align(pod_bulk_button, LV_ALIGN_TOP_RIGHT, -cfg->padding, cfg->padding + cfg->top_bar_height);
+	lv_obj_t *bulk_icon = lv_image_create(pod_bulk_button);
+	lv_image_set_src(bulk_icon, &icon_download);
+	lv_obj_add_style(bulk_icon, &theme_style_icon, 0);
+	lv_obj_center(bulk_icon);
+	lv_obj_add_event_cb(pod_bulk_button, pod_bulk_cb, LV_EVENT_CLICKED, NULL);
 	// The picker owns the profile editor too (§11.6): its delegate tells this
 	// page when a selection or new active profile needs remote state cleared and
 	// libraries loaded, when an edit to the active profile must be validated in

@@ -45,12 +45,15 @@ typedef struct {
 static album_member_t *members;
 static size_t member_count, member_capacity;
 static bool members_ready, members_sorted;
+static unsigned kept_revision;
+unsigned tidalcache_kept_revision(void) { return __atomic_load_n(&kept_revision, __ATOMIC_RELAXED); }
 static int compare_album(const void *x, const void *y) { return strcmp(((const album_member_t *)x)->album, ((const album_member_t *)y)->album); }
 static pthread_mutex_t members_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void tidalcache_reset_album_counts(void) {
 	pthread_mutex_lock(&members_lock);
 	members_ready = false;
+	__atomic_add_fetch(&kept_revision, 1, __ATOMIC_RELAXED);
 	pthread_mutex_unlock(&members_lock);
 }
 
@@ -72,6 +75,7 @@ static bool append_member(long track, const char *album) {
 
 static void update_member(long track, const char *album) {
 	pthread_mutex_lock(&members_lock);
+	__atomic_add_fetch(&kept_revision, 1, __ATOMIC_RELAXED);
 	if (members_ready) {
 		for (size_t i = 0; i < member_count; i++) {
 			if (members[i].track == track) {
@@ -99,15 +103,11 @@ const char *tidalcache_last_error(void) { return last_error; }
 
 static void set_error(const char *what) { snprintf(last_error, sizeof(last_error), "%s", what ? what : ""); }
 
-// The keep support is defined at the bottom of the file (it needs read_tag and
-// prune); the sweep and the scanner only ask these two questions.
+// The scanner uses the kept-file helpers defined below.
 static long entry_track_id(const char *name);
 static bool is_kept_id(long track_id);
 static bool find_saved(long track_id, char *out, size_t size);
 static bool tidalcache_unkeep(long track_id);
-
-
-void tidalcache_abandon_all(void);
 
 static void register_abandon_once(void) {
 	static bool done;
@@ -2203,7 +2203,6 @@ bool tidalcache_remove_track(long track_id) {
 	return ok;
 }
 
-// One kept entry as collected from the directory, before it is sorted.
 typedef struct {
 	char album[TIDAL_TITLE_MAX];
 	char album_artist[TIDAL_NAME_MAX];
@@ -2247,12 +2246,12 @@ static void kept_cover_path(const char *path, char *cover, size_t size) {
 
 static int collect_kept(kept_entry_t **out) {
 	DIR *d = opendir(cache_dir);
+	if (!d && errno != ENOENT) return -1;
 	kept_entry_t *all = NULL;
 	int count = 0, capacity = 0;
 	if (d) {
 		struct dirent *e;
 		while ((e = readdir(d)) != NULL) {
-			// One marker per track, regardless of the actual audio container.
 			char path[512];
 			long id = kept_path(e->d_name, path, sizeof(path));
 			if (!id) {
@@ -2261,7 +2260,7 @@ static int collect_kept(kept_entry_t **out) {
 			if (count == capacity) {
 				int next = capacity ? capacity * 2 : 64;
 				kept_entry_t *grown = realloc(all, (size_t)next * sizeof(*all));
-				if (!grown) { free(all); closedir(d); return 0; }
+				if (!grown) { free(all); closedir(d); return -1; }
 				all = grown;
 				capacity = next;
 			}
@@ -2341,6 +2340,7 @@ int tidalcache_kept_groups(tidal_album_t *out, int max, int offset, bool artists
 	if (!out || max <= 0 || offset < 0 || !tidalcache_ready()) return 0;
 	kept_entry_t *all = NULL;
 	int count = collect_kept(&all), filled = 0;
+	if (count < 0) return count;
 	for (int i = 0; i < count && filled < max; i++) {
 		if (all[i].playlist_only) continue;
 		const char *owner = group_artist(&all[i]);

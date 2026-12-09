@@ -1587,6 +1587,7 @@ static void repeat_held(int code, bool headset) {
 }
 
 static void run_mapped_action(keymap_button_t button) {
+	const sysinfo_model_t *model = sysinfo_model();
 	switch (effective_action(button)) {
 	case KEYMAP_ACTION_PLAY_PAUSE:
 		gui_notify_key(GUI_KEY_PLAY_PAUSE);
@@ -1595,7 +1596,8 @@ static void run_mapped_action(keymap_button_t button) {
 		gui_notify_key(GUI_KEY_PREV);
 		break;
 	case KEYMAP_ACTION_NEXT:
-		gui_notify_key(GUI_KEY_NEXT);
+		gui_notify_key(button == KEYMAP_BTN_NEXT && model && model->podcast_forward_seek
+					   ? GUI_KEY_NEXT_SEEK_PODCAST : GUI_KEY_NEXT);
 		break;
 	case KEYMAP_ACTION_VOLUME_UP:
 		apply_volume_step(KEY_VOLUMEUP);
@@ -1610,8 +1612,7 @@ static void run_mapped_action(keymap_button_t button) {
 }
 
 static void handle_key_press(const char *node, int code, bool headset) {
-	// The side buttons, translated from kernel code to the button as held (see
-	// keymap_button_for_code() for the R3 Pro II's swapped media keys).
+	// Translate side buttons before applying the user mapping.
 	if (!headset) {
 		keymap_button_t button = keymap_button_for_code(code);
 		if (button != KEYMAP_BTN_COUNT) {
@@ -1630,9 +1631,7 @@ static void handle_key_press(const char *node, int code, bool headset) {
 		gui_notify_key(GUI_KEY_PLAY_PAUSE);
 		break;
 
-	// Only the cable remote reaches here: the side buttons were translated and
-	// dispatched above. On a remote next is next -- the upper/lower swap
-	// compensates for the buttons on the case, and there are none here.
+	// The cable remote does not use a side-button mapping.
 	case KEY_NEXTSONG:
 		gui_notify_key(GUI_KEY_NEXT);
 		break;
@@ -2350,13 +2349,13 @@ static void handle_bt_remote_key(const char *node, int code, bool usb) {
 	case KEY_NEXTSONG:
 	case KEY_FASTFORWARD:
 		printf("input: %s next\n", node);
-		gui_notify_key(GUI_KEY_NEXT);
+		gui_notify_key(usb ? GUI_KEY_NEXT : GUI_KEY_NEXT_SEEK_PODCAST);
 		break;
 
 	case KEY_PREVIOUSSONG:
 	case KEY_REWIND:
 		printf("input: %s previous\n", node);
-		gui_notify_key(GUI_KEY_PREV);
+		gui_notify_key(usb ? GUI_KEY_PREV : GUI_KEY_PREV_SEEK_PODCAST);
 		break;
 
 	// A volume request COMING FROM the headphones is not the locked case (that

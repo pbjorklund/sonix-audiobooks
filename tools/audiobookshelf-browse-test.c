@@ -1,22 +1,5 @@
-// Focused §10.3 tests for the M2 WS4 query work (Bob spec §10.1).
-//
-// Offline mode (default): the network surface is a stubbed http_request() that
-// captures the URL, so the EXACT server query mapping is pinned byte for byte
-// -- the five sort fields, the desc 0|1 literal, zero-based pages, limit=40,
-// minified=0, collapseseries=0, and every group filter built as standard
-// padded Base64 that then survives URL encoding ("+", "/" and "=" of the
-// alphabet arrive as %2B %2F %3D; this is emphatically NOT Base64URL).
-// Response, truncation and ownership behavior run against canned JSON here.
-//
-// Live mode (-DABS_BROWSE_TEST_LIVE): the real HTTP machinery talks to the
-// running fixture mock (tools/audiobookshelf_mock.py), once per checked-in
-// fixture alias, exercising pagination/total, all four group kinds through
-// filterdata, server-side ordering, and the search contract: request limit
-// 101, retain 100, with the honest has_more probe on the "overflow" corpus.
-//
-// No GUI code and no LVGL here. Credentials flow through the profile store,
-// so audiobookshelf_init() and its worker thread stay unreferenced (linker
-// pruning keeps this harness light).
+// The stub mode pins URL encoding, paging, filters, and response validation.
+// The live mode uses the real HTTP transport and the checked-in mock fixtures.
 
 #include "src/system/core/config.h"
 #include "src/system/net/http.h"
@@ -712,15 +695,15 @@ static void podcast_catalogue_tests(void) {
 	bool more = false;
 	snprintf(spy.body, sizeof(spy.body), "{\"total\":3,\"results\":[{\"id\":\"show-1\",\"mediaType\":\"podcast\","
 		"\"media\":{\"metadata\":{\"title\":\"Example Show\",\"author\":\"Host\"},\"numEpisodes\":41}}]}");
-	expect_int("podcast shows", audiobookshelf_podcast_shows(&auth, "lib", NULL, 1, 0, results, 1, &more), 1);
+	expect_int("podcast shows", audiobookshelf_podcast_shows(&auth, "lib", NULL, 1, 0, results, 1, &more, NULL), 1);
 	expect_str("minified show page", captured_path(),
 		"/api/libraries/lib/items?limit=1&page=1&sort=media.metadata.title&minified=1");
 	expect_str("podcast author", results[0].author, "Host");
 	expect_int("episode count", results[0].tracks, 41);
 	assert(more);
-	assert(audiobookshelf_podcast_shows(&auth, "lib", NULL, 0, 1, results, 1, &more) == 1);
+	assert(audiobookshelf_podcast_shows(&auth, "lib", NULL, 0, 1, results, 1, &more, NULL) == 1);
 	expect_str("newest shows", captured_path(), "/api/libraries/lib/items?limit=1&page=0&sort=addedAt&minified=1&desc=1");
-	assert(audiobookshelf_podcast_shows(&auth, "lib", NULL, 0, -1, results, 1, &more) == 1);
+	assert(audiobookshelf_podcast_shows(&auth, "lib", NULL, 0, -1, results, 1, &more, NULL) == 1);
 	expect_str("oldest shows", captured_path(), "/api/libraries/lib/items?limit=1&page=0&sort=addedAt&minified=1&desc=0");
 	snprintf(spy.body, sizeof(spy.body), "{\"id\":\"owner\",\"mediaProgress\":["
 		"{\"episodeId\":\"a\",\"libraryItemId\":\"show-1\",\"isFinished\":true},"
@@ -732,26 +715,26 @@ static void podcast_catalogue_tests(void) {
 	expect_int("show unheard count", results[0].unheard, 40);
 	snprintf(spy.body, sizeof(spy.body), "{\"podcast\":[{\"libraryItem\":{\"id\":\"show-1\"}},"
 		"{\"libraryItem\":{\"id\":\"show-2\"}}],\"book\":[{\"libraryItem\":{\"id\":\"book-1\"}}]}");
-	expect_int("podcast search", audiobookshelf_podcast_shows(&auth, "lib", "show & host", 0, 0, results, 1, &more), 1);
+	expect_int("podcast search", audiobookshelf_podcast_shows(&auth, "lib", "show & host", 0, 0, results, 1, &more, NULL), 1);
 	expect_str("search route", captured_path(), "/api/libraries/lib/search?q=show%20%26%20host&limit=2");
 	expect_str("podcast search result", results[0].id, "show-1");
 	assert(more);
 	snprintf(spy.body, sizeof(spy.body), "{\"episodes\":[{\"id\":\"ep\",\"libraryItemId\":\"show\","
 		"\"podcastId\":\"internal\",\"title\":\"Episode\",\"publishedAt\":1700000000000,\"duration\":60}]}");
 	abs_episode_row_t episodes[2];
-	expect_int("latest episodes", audiobookshelf_latest_episodes(&auth, "lib", 2, episodes, 2, &more), 1);
+	expect_int("latest episodes", audiobookshelf_latest_episodes(&auth, "lib", 2, episodes, 2, &more, NULL), 1);
 	expect_str("latest route", captured_path(), "/api/libraries/lib/recent-episodes?limit=2&page=2");
 	expect_str("episode parent", episodes[0].show_id, "show");
 	expect_str("episode identity", episodes[0].episode_id, "ep");
 	assert(episodes[0].published_ms == 1700000000000LL && !more);
 	spy_oversize = true;
 	expect_int("truncated latest page retried as two half pages",
-		audiobookshelf_latest_episodes(&auth, "lib", 2, episodes, 2, &more), 2);
+		audiobookshelf_latest_episodes(&auth, "lib", 2, episodes, 2, &more, NULL), 2);
 	expect_str("second half preserves logical offset", captured_path(),
 		"/api/libraries/lib/recent-episodes?limit=1&page=5");
 	assert(more);
 	snprintf(spy.body, sizeof(spy.body), "{\"episodes\":null}");
-	expect_int("malformed episode list", audiobookshelf_latest_episodes(&auth, "lib", 0, episodes, 2, &more), -1);
+	expect_int("malformed episode list", audiobookshelf_latest_episodes(&auth, "lib", 0, episodes, 2, &more, NULL), -1);
 	abs_profiles_snapshot_wipe(&auth);
 }
 
@@ -1191,12 +1174,25 @@ int main(int argc, char **argv) {
 	abs_auth_snapshot_t auth;
 	assert(audiobookshelf_browse_credentials(&auth));
 	abs_episode_row_t *episodes = NULL;
-	expect_int("41-episode show", audiobookshelf_show_episodes(&auth, "pod-41", NULL, &episodes), 41);
+	expect_int("41-episode show", audiobookshelf_show_episodes(&auth, "pod-41", NULL, &episodes, NULL), 41);
 	for (int i = 0; i < 41; i++) expect_str("show parent", episodes[i].show_id, "pod-41");
 	assert(episodes[0].published_ms >= episodes[1].published_ms);
 	free(episodes);
-	expect_int("show above ordinary response cap", audiobookshelf_show_episodes(&auth, "pod-big", NULL, &episodes), 120);
+	expect_int("show above ordinary response cap", audiobookshelf_show_episodes(&auth, "pod-big", NULL, &episodes, NULL), 120);
 	expect_str("large show parent", episodes[119].show_id, "pod-big");
+	free(episodes);
+	char flag[512];
+	assert(snprintf(flag, sizeof(flag), "%s/wifi-off", work) < (int)sizeof(flag));
+	FILE *offline = fopen(flag, "w");
+	assert(offline && fclose(offline) == 0 && setenv("SONIX_TEST_OFFLINE_FLAG", flag, 1) == 0);
+	int status = 200;
+	expect_int("offline stream open", audiobookshelf_show_episodes(&auth, "offline-stream-sentinel", NULL, &episodes, &status), -1);
+	assert(!episodes && status == 0);
+	abs_episode_row_t row;
+	bool more;
+	expect_int("offline buffered request", audiobookshelf_latest_episodes(&auth, "offline-http-sentinel", 0, &row, 1, &more, NULL), -1);
+	assert(remove(flag) == 0);
+	expect_int("reconnect", audiobookshelf_show_episodes(&auth, "pod-41", NULL, &episodes, NULL), 41);
 	free(episodes);
 	abs_profiles_snapshot_wipe(&auth);
 	free((void *)list_lib);

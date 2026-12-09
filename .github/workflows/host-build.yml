@@ -32,7 +32,7 @@ jobs:
       - name: Compile the host simulator
         # The Makefile target is `host`; it builds sonix_player_host and clones
         # LVGL 9.6.0 on first use.
-        run: make host -j2
+        run: make host -j2 && bash ../tools/download-progress-test.sh
       - name: Exercise audiobook catalog and resume
         working-directory: ${{ github.workspace }}
         env:
@@ -71,6 +71,7 @@ jobs:
           SONIX_PODCAST_SMOKE_FINISH=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_SYNC=1 SONIX_PODCAST_SMOKE_ART=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_FILTERS=1 tools/audiobookshelf-podcast-smoke.sh
+          SONIX_PODCAST_SMOKE_NAV_CACHE=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_ROW_DOWNLOAD=1 SONIX_PODCAST_SMOKE_ART=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_ROW_DOWNLOAD=1 SONIX_PODCAST_SMOKE_NO_DATE=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_DETAIL_QUEUE=1 tools/audiobookshelf-podcast-smoke.sh
@@ -116,7 +117,7 @@ jobs:
         run: bash tools/upstream-regression.sh
       - name: Run episode progress, history and show parsing tests
         working-directory: ${{ github.workspace }}
-        run: tools/audiobookshelf-episode-test.sh
+        run: tools/audiobookshelf-episode-test.sh && bash tools/audiobookshelf-bulk-test.sh
       - name: Run the outbox and decision unit tests
         working-directory: ${{ github.workspace }}
         run: bash tools/audiobookshelf-outbox-test.sh

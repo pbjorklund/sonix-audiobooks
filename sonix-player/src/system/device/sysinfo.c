@@ -44,6 +44,7 @@ static const sysinfo_model_t MODELS[] = {
 		.tap_wake = false,
 		.one_flank = true,
 		.media_keys_swapped = false,
+		.podcast_forward_seek = true,
 	},
 };
 

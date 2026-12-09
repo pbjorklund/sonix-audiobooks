@@ -39,13 +39,16 @@ int abs_episode_download_list(const char *server, const char *owner, const char 
 	abs_episode_row_t *out, int cap, bool *more);
 bool abs_episode_download_remove(const char *server, const char *owner, const char *show,
 	const char *episode, const char *in_use);
+typedef struct { char show[ABS_ID_MAX], episode[ABS_ID_MAX]; } abs_episode_download_id_t;
 typedef struct {
 	unsigned generation;
 	char server[ABS_SERVER_MAX], owner[ABS_ID_MAX], show[ABS_ID_MAX];
 	bool finished_only;
 	int count;
-	struct { char show[ABS_ID_MAX], episode[ABS_ID_MAX]; } *episodes;
+	abs_episode_download_id_t *episodes;
 } abs_episode_removal_t;
+// Snapshot the verified namespace for reconciliation, including all shows if show is blank.
+bool abs_episode_download_inventory(abs_episode_removal_t *plan, const char *in_use);
 // Snapshot the exact downloads offered for confirmation. An empty show is
 // allowed only for played-only cleanup across all shows. Caller frees episodes.
 bool abs_episode_removal_plan(abs_episode_removal_t *plan, const char *in_use);
