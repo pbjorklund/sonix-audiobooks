@@ -56,6 +56,12 @@ bool cover_load_for_dir(const char *dirpath, int box_w, int box_h, cover_fit_t f
 // itself is the artwork. AirPlay is the caller -- shairport writes what the
 // phone sent to /tmp/cover-<md5>.jpg and hands over that path.
 bool cover_load_image_file(const char *path, int box_w, int box_h, cover_fit_t fit, cover_image_t *out);
+// Read a square list thumbnail from the card database, or decode and store it on a miss.
+bool cover_list_thumbnail(const char *path, int size, cover_image_t *out);
+void cover_clear_list_thumbnails(void);
+// Immutable TIDAL CDN IDs remain valid after the temporary encoded JPEG is purged.
+bool cover_cached_tidal_thumbnail(const char *key, cover_image_t *out);
+void cover_store_tidal_thumbnail(const char *key, const cover_image_t *image);
 
 // The same from bytes already in memory, for a picture that has no path of its
 // own: the cover of an EPUB, which lives inside the book's ZIP and would have

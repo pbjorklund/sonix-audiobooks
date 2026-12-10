@@ -1011,11 +1011,7 @@ static void art_poll_cb(lv_timer_t *timer) {
 		freed = true;
 	}
 
-	// A freed slot must be handed out again immediately. There are more rows
-	// than slots, so art_request_visible() serves what it can and returns;
-	// without this pass the rows beyond the twelfth would only be asked for
-	// again on the next scroll, and never at all if the last scroll happened
-	// while every slot was busy.
+	// Refill slots here: a visible row should not need another scroll to get artwork.
 	if (freed) {
 		art_request_visible();
 	}
@@ -1084,8 +1080,9 @@ static void art_request_visible(void) {
 
 		slot_owner[free_slot] = row;
 		art_wake();
-		if (download_view(list_kind))
-			qobuzart_request_local(&tidal_art_owner, free_slot, row_cover_url[row], ROW_THUMB);
+		if (download_view(list_kind)) qobuzart_request_local(&tidal_art_owner, free_slot, row_cover_url[row], ROW_THUMB);
+		else if (list_kind != JOB_SEARCH_ARTISTS && list_kind != JOB_USER_PLAYLISTS)
+			qobuzart_request_album(&tidal_art_owner, free_slot, row_cover_url[row], ROW_THUMB);
 		else qobuzart_request(&tidal_art_owner, free_slot, row_cover_url[row], ROW_THUMB);
 	}
 }
@@ -1263,6 +1260,7 @@ static void activity_progress(album_badge_t *badge, int track_percent) {
 	download_progress_set(badge->active_icon, progress);
 }
 
+static bool awaiting_album_counts;
 static void refresh_album_badges(void) {
 	int track_percent = tidalcache_download_percent(tidalkeep_state().current);
 	const char *ids[TIDAL_MAX_HELD];
@@ -1272,7 +1270,7 @@ static void refresh_album_badges(void) {
 		ids[i] = album_badges[i].track_id || !album_badges[i].show_kept ? "" : album_badges[i].id;
 		count_albums |= ids[i][0] != '\0';
 	}
-	if (count_albums) tidalcache_kept_album_counts(ids, counts, album_badge_count);
+	awaiting_album_counts = count_albums && !tidalcache_list_badges(ids, counts, album_badge_count);
 	arrange_favourite_albums(counts);
 	for (int i = 0; i < album_badge_count; i++) {
 		album_badge_t *badge = &album_badges[i];
@@ -2216,7 +2214,7 @@ static void queue_watch_cb(lv_timer_t *timer) {
 	if ((screen == list_screen || screen == tidal_screen) && power_screen_is_on() && !player_sheet_is_open()) {
 		refresh_download_status(downloads);
 		if (screen == list_screen && album_badge_count &&
-			(downloads.active != last_badges.active || downloads.current != last_badges.current ||
+			(awaiting_album_counts || downloads.active != last_badges.active || downloads.current != last_badges.current ||
 			 downloads.pending != last_badges.pending || downloads.done != last_badges.done ||
 			 downloads.failed != last_badges.failed)) {
 			refresh_album_badges();
@@ -2908,8 +2906,6 @@ static void *worker_main(void *arg) {
 				result_count = kept_count;
 				snprintf(result_title, sizeof(result_title), "%s", kept_title);
 			} else {
-				if (album_collection(job.kind))
-					tidalcache_kept_album_counts(NULL, NULL, 0);
 				if (!restored_snapshot && can_link_album_list(job.kind))
 					mark_album_folders(result_albums + off, n);
 				result_from = off;
@@ -3223,8 +3219,6 @@ static void background_list(const job_t *job, unsigned serial) {
 		default: break;
 		}
 	}
-	if (album_collection(job->kind))
-		tidalcache_kept_album_counts(NULL, NULL, 0);
 	if (can_link_album_list(job->kind)) mark_album_folders(result->rows, result->count);
 	if (!gui_post(apply_background_list, result)) {
 		free(result->rows);

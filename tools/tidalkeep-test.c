@@ -340,9 +340,9 @@ int main(int argc, char **argv) {
 	snprintf(tags,sizeof(tags),"%s.tags",saved_path); snprintf(hidden_tags,sizeof(hidden_tags),"%s.hidden",tags);
 	assert(rename(tags,hidden_tags)==0);
 	tidalcache_kept_album_counts(albums,counts,3); assert(counts[1]==2);
-	tidalcache_reset_album_counts(); tidalcache_kept_album_counts(albums,counts,3); assert(counts[1]==1);
-	assert(rename(hidden_tags,tags)==0); tidalcache_reset_album_counts();
-	tidalcache_kept_album_counts(albums,counts,3); assert(counts[1]==2);
+	tidalcache_reset_album_counts(); assert(!tidalcache_album_counts(albums,counts,3,false));
+	assert(tidalcache_album_counts(albums,counts,3,true) && counts[1]==1);
+	assert(rename(hidden_tags,tags)==0); tidalcache_reset_album_counts(); assert(tidalcache_album_counts(albums,counts,3,true) && counts[1]==2);
 	// Same name from a distinct track must not overwrite the first download.
 	aac.id = 114;
 	make_file(114, "m4a");

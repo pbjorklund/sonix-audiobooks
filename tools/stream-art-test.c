@@ -9,15 +9,23 @@
 
 #include "src/gui/streaming/qobuzart.h"
 
-static atomic_int fetches, decodes;
+static atomic_int fetches, decodes, blocked, unblock;
 static const char source[] = "https://fixture.invalid/cover.jpg";
 static const char qobuz, podcast;
+static const char album[] = "https://resources.tidal.com/images/art/id/1280x1280.jpg";
+static const char small[] = "https://resources.tidal.com/images/art/id/80x80.jpg";
+void cover_clear_list_thumbnails(void) {}
+bool cover_cached_tidal_thumbnail(const char *key, cover_image_t *out) { (void)key; (void)out; return false; }
+void cover_store_tidal_thumbnail(const char *key, const cover_image_t *image) { assert(!strncmp(key,"tidal1:60:",10) && image->pixels); }
 
-void thread_be_background(const char *name) { (void)name; }
+void thread_be_low_priority(const char *name) { (void)name; }
 
 bool http_get(const char *url, char **out, size_t *len, size_t limit, int timeout) {
 	(void)limit; (void)timeout;
-	assert(!strcmp(url, source));
+	if (!strcmp(url, "https://fixture.invalid/stalled")) {
+		blocked = 1;
+		while (!unblock) nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+	} else assert(!strcmp(url, source) || !strcmp(url, small));
 	fetches++;
 	*out = strdup("fixture");
 	assert(*out);
@@ -27,8 +35,9 @@ bool http_get(const char *url, char **out, size_t *len, size_t limit, int timeou
 
 const char *http_last_error(void) { return ""; }
 
-bool cover_load_image_file(const char *path, int w, int h, cover_fit_t fit, cover_image_t *out) {
-	assert(access(path, R_OK) == 0 && w == h && fit == COVER_FIT_COVER);
+bool cover_list_thumbnail(const char *path, int w, cover_image_t *out) {
+	int h = w;
+	assert(access(path, R_OK) == 0);
 	decodes++;
 	out->pixels = malloc(w * h * 2);
 	assert(out->pixels);
@@ -36,6 +45,11 @@ bool cover_load_image_file(const char *path, int w, int h, cover_fit_t fit, cove
 	out->dsc.data_size = w * h * 2;
 	out->dsc.data = out->pixels;
 	return true;
+}
+
+bool cover_load_image_file(const char *path, int w, int h, cover_fit_t fit, cover_image_t *out) {
+	assert(w == h && fit == COVER_FIT_COVER);
+	return cover_list_thumbnail(path, w, out);
 }
 
 void cover_free(cover_image_t *image) {
@@ -78,6 +92,18 @@ int main(int argc, char **argv) {
 	qobuzart_request(&qobuz, 0, source, 60);
 	first = take(&qobuz, 0);
 	assert(decodes == 3 && fetches == 2);
+	cover_free(&first);
+	qobuzart_request(&qobuz, 0, "https://fixture.invalid/stalled", 60);
+	for (int i = 0; !blocked && i < 2000; i++) nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+	assert(blocked);
+	qobuzart_request(&qobuz, 1, source, 61); // disk hit, not in decoded RAM cache
+	second = take(&qobuz, 1);
+	cover_free(&second);
+	unblock = 1;
+	first = take(&qobuz, 0);
+	cover_free(&first);
+	qobuzart_request_album(&qobuz, 0, album, 60);
+	first = take(&qobuz, 0);
 	cover_free(&first);
 	qobuzart_clear();
 	return 0;

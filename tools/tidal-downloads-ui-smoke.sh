@@ -461,12 +461,11 @@ assert r > 225 and g < 40 and b > 155, "cached cover missing while catalogue req
     if assert_label cache-left-view 'Updated Fixture'; then exit 1; fi
     reads=$(grep -c 'GET /users/1/favorites/albums?' "$WORK/mock.log")
     kill "$PLAYER"; wait "$PLAYER" || true; PLAYER=''
-    touch "$WORK/reject-favourites"
-    start_player
-    open_tidal_home; click 180 524
+    rm -f "$CARD/.local/qobuz-art/$cover_key.img" # clean shutdown removes transient JPEGs
+    touch "$WORK/reject-favourites"; start_player; open_tidal_home; click 180 524
     shot cache-restarted
-    assert_label cache-restarted 'Updated Fixture'
-    [[ $(grep -c 'GET /users/1/favorites/albums?' "$WORK/mock.log") == "$reads" ]]
+    assert_label cache-restarted 'Updated Fixture'; [[ $(grep -c 'GET /users/1/favorites/albums?' "$WORK/mock.log") == "$reads" ]]
+    ffmpeg -v error -i "$WORK/cache-restarted.png" -pix_fmt rgb24 -f rawvideo - | python3 -c 'import sys; p=sys.stdin.buffer.read(); assert sum(r>225 and g<40 and b>155 for r,g,b in zip(p[0::3],p[1::3],p[2::3]))>1500, "thumbnail missing after JPEG cleanup and restart"'
     printf 'TIDAL cached lists: warm and restarted opens made no collection request; explicit refresh, error and stale response passed.\n'
     exit 0
 fi

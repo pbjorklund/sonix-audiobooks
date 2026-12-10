@@ -24,6 +24,7 @@ typedef struct {
 	char url[QOBUZART_URL_MAX];
 	int size;
 	bool local;
+	bool needs_fetch, tidal_album;
 
 	uint32_t generation; // bumped by every request and every release
 	bool pending;
@@ -39,7 +40,7 @@ static char art_dir[512];
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wakeup = PTHREAD_COND_INITIALIZER;
-static bool started;
+static bool reader_started, fetcher_started;
 
 // An encoded file on disk still needs a JPEG decode for each row. Keep the
 // last few small remote thumbnails so repeated tracks and podcast episodes
@@ -166,9 +167,9 @@ static bool fetch(const char *url, const char *path) {
 }
 
 // Call with the lock held.
-static int next_pending(void) {
+static int next_pending(bool fetcher) {
 	for (int i = 0; i < QOBUZART_SLOTS; i++) {
-		if (slots[i].pending && !slots[i].running) {
+		if (slots[i].pending && !slots[i].running && slots[i].needs_fetch == fetcher) {
 			return i;
 		}
 	}
@@ -176,14 +177,13 @@ static int next_pending(void) {
 }
 
 static void *worker_main(void *arg) {
-	(void)arg;
-	// Background priority like every other worker: a list thumbnail is not
-	// worth a dropped UI frame.
-	thread_be_background("qobuz art");
+	bool fetcher = arg != NULL;
+	// Visible artwork needs CPU even while playback and the UI are busy.
+	thread_be_low_priority(fetcher ? "art fetch" : "art reader");
 
 	pthread_mutex_lock(&lock);
 	for (;;) {
-		int index = next_pending();
+		int index = next_pending(fetcher);
 		if (index < 0) {
 			pthread_cond_wait(&wakeup, &lock);
 			continue;
@@ -193,7 +193,7 @@ static void *worker_main(void *arg) {
 		char url[QOBUZART_URL_MAX];
 		memcpy(url, slot->url, sizeof(url));
 		int size = slot->size;
-		bool local = slot->local;
+		bool local = slot->local, tidal_album = slot->tidal_album;
 		uint32_t generation = slot->generation;
 		unsigned epoch = decoded_epoch;
 		cover_image_t image = {0};
@@ -212,20 +212,45 @@ static void *worker_main(void *arg) {
 		pthread_mutex_unlock(&lock);
 
 		char path[600];
-		bool found = reused;
+		bool found = reused, handoff = false;
+		static const char cdn[] = "https://resources.tidal.com/images/";
+		char key[72] = "";
+		if (!fetcher && !local && !reused && size <= 120 && !strncmp(url, cdn, sizeof(cdn)-1)) {
+			char hash[MD5_HEX_LEN];
+			md5_hex(url, strlen(url), hash);
+			snprintf(key, sizeof(key), "tidal1:%d:%s", size, hash);
+			found = cover_cached_tidal_thumbnail(key, &image);
+		}
 		if (local) {
-			found = cover_load_image_file(url, size, size, COVER_FIT_COVER, &image);
-		} else if (!reused && art_path(url, path, sizeof(path)) && fetch(url, path)) {
-			found = cover_load_image_file(path, size, size, COVER_FIT_COVER, &image);
-			if (!found) {
-				// Downloaded but undecodable is a different fault from never
-				// downloaded, and both look like the same grey square.
-				fprintf(stderr, "art: '%s' downloaded but does not decode\n", path);
+			found = cover_list_thumbnail(url, size, &image);
+		} else if (!found && art_path(url, path, sizeof(path))) {
+			struct stat st;
+			// Use existing full-size files offline. On a cold miss, fetch the
+			// album CDN's small rendition under its own key, not the player-art key.
+			char small[QOBUZART_URL_MAX];
+			const char *end = strrchr(url, '/'), *source = url;
+			if (tidal_album && !strncmp(url, cdn, sizeof(cdn)-1) && end && stat(path, &st) != 0 &&
+				snprintf(small, sizeof(small), "%.*s/80x80.jpg", (int)(end-url), url) < (int)sizeof(small)) {
+				source = small;
+				art_path(source, path, sizeof(path));
 			}
+			if (fetcher) handoff = fetch(source, path);
+			else if (stat(path, &st) || st.st_size == 0) handoff = true;
+			else if (key[0]) {
+				found = cover_load_image_file(path, size, size, COVER_FIT_COVER, &image);
+				if (found) cover_store_tidal_thumbnail(key, &image);
+			} else found = cover_list_thumbnail(path, size, &image);
 		}
 
 		pthread_mutex_lock(&lock);
 		slot->running = false;
+		if (handoff && slot->generation == generation && epoch == decoded_epoch) {
+			slot->needs_fetch = !fetcher;
+			slot->pending = true;
+			pthread_cond_broadcast(&wakeup);
+			continue;
+		}
+		if (slot->pending) pthread_cond_broadcast(&wakeup);
 		if (found && !local && !reused && epoch == decoded_epoch && image.dsc.data_size <= DECODED_MAX_BYTES) {
 			cover_image_t copy;
 			if (copy_image(&copy, &image)) {
@@ -252,15 +277,13 @@ static void *worker_main(void *arg) {
 	return NULL;
 }
 
-static void start_worker(void) {
-	if (started) {
-		return;
-	}
+static bool start_worker(bool *started, void *arg) {
 	pthread_t thread;
-	if (pthread_create(&thread, NULL, worker_main, NULL) == 0) {
+	if (!*started && pthread_create(&thread, NULL, worker_main, arg) == 0) {
 		pthread_detach(thread);
-		started = true;
+		*started = true;
 	}
+	return *started;
 }
 
 // Call with the lock held: clears the slot and frees any image it already
@@ -301,14 +324,13 @@ static void take_pool_locked(const void *owner) {
 	pool_owner = owner;
 }
 
-static void request_art(const void *owner, int slot_index, const char *url, int size, bool local) {
+static void request_art(const void *owner, int slot_index, const char *url, int size, bool local, bool album) {
 	if (slot_index < 0 || slot_index >= QOBUZART_SLOTS || !url || !url[0] || size <= 0) {
 		return;
 	}
 
 	pthread_mutex_lock(&lock);
 	take_pool_locked(owner);
-	start_worker();
 
 	slot_t *slot = &slots[slot_index];
 	// Skip the fetch only if the same image is ready and still held here.
@@ -326,17 +348,24 @@ static void request_art(const void *owner, int slot_index, const char *url, int 
 	snprintf(slot->url, sizeof(slot->url), "%s", url);
 	slot->size = size;
 	slot->local = local;
-	slot->pending = true;
-	pthread_cond_signal(&wakeup);
+	slot->tidal_album = album;
+	slot->needs_fetch = false;
+	slot->pending = start_worker(&reader_started, NULL) && (local || start_worker(&fetcher_started, &fetcher_started));
+	slot->done = !slot->pending;
+	pthread_cond_broadcast(&wakeup);
 	pthread_mutex_unlock(&lock);
 }
 
 void qobuzart_request(const void *owner, int slot_index, const char *url, int size) {
-	request_art(owner, slot_index, url, size, false);
+	request_art(owner, slot_index, url, size, false, false);
+}
+
+void qobuzart_request_album(const void *owner, int slot_index, const char *url, int size) {
+	request_art(owner, slot_index, url, size, false, true);
 }
 
 void qobuzart_request_local(const void *owner, int slot_index, const char *path, int size) {
-	request_art(owner, slot_index, path, size, true);
+	request_art(owner, slot_index, path, size, true, false);
 }
 
 void qobuzart_release(const void *owner, int slot_index) {
@@ -405,6 +434,7 @@ void qobuzart_clear(void) {
 	pool_owner = NULL;
 	pthread_mutex_unlock(&lock);
 
+	cover_clear_list_thumbnails();
 	if (!dir[0]) {
 		return;
 	}

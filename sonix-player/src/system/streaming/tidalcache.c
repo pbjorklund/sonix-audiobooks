@@ -2095,12 +2095,11 @@ static long kept_path(const char *name, char *path, size_t size) {
 	return id > 0 && tidalcache_find(id, path, size) ? id : 0;
 }
 
-void tidalcache_kept_album_counts(const char *const *album_ids, int *counts, int count) {
-	for (int i = 0; i < count; i++) {
-		counts[i] = 0;
-	}
-	pthread_mutex_lock(&members_lock);
-	if (!members_ready && tidalcache_ready()) {
+bool tidalcache_album_counts(const char *const *album_ids, int *counts, int count, bool wait) {
+	for (int i = 0; i < count; i++) counts[i] = 0;
+	if (wait) pthread_mutex_lock(&members_lock);
+	else if (pthread_mutex_trylock(&members_lock) != 0) return false;
+	if (wait && !members_ready && tidalcache_ready()) {
 		member_count = 0;
 		DIR *d = opendir(cache_dir);
 		members_ready = d || errno == ENOENT;
@@ -2136,12 +2135,11 @@ void tidalcache_kept_album_counts(const char *const *album_ids, int *counts, int
 			else
 				hi = mid;
 		}
-		while (lo < member_count && !strcmp(members[lo].album, album_ids[i])) {
-			counts[i]++;
-			lo++;
-		}
+		while (lo < member_count && !strcmp(members[lo].album, album_ids[i])) { counts[i]++; lo++; }
 	}
+	bool ready = members_ready;
 	pthread_mutex_unlock(&members_lock);
+	return ready;
 }
 
 static bool tidalcache_unkeep(long track_id) {

@@ -213,7 +213,13 @@ bool tidalcache_kept_track(long id, tidal_track_t *out);
 // Count complete, kept tracks by album ID in one scan of the card.
 void tidalcache_reset_album_counts(void);
 unsigned tidalcache_kept_revision(void);
-void tidalcache_kept_album_counts(const char *const *album_ids, int *counts, int count);
+// List UI: use cached counts or schedule the initial scan without blocking.
+bool tidalcache_list_badges(const char *const *ids, int *counts, int n);
+// wait=false is a memory-only, nonblocking lookup for visible list badges.
+bool tidalcache_album_counts(const char *const *album_ids, int *counts, int count, bool wait);
+static inline void tidalcache_kept_album_counts(const char *const *ids, int *counts, int n) {
+	(void)tidalcache_album_counts(ids, counts, n, true);
+}
 
 // Deletes a track's files and sidecars and lifts its keep marker.
 bool tidalcache_remove_track(long track_id);
