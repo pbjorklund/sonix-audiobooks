@@ -3123,9 +3123,9 @@ static bool show_cached_list(const job_t *job) {
 	result_count = entry->count;
 	result_from = 0;
 	result_kept_album = job->kind == JOB_KEPT_TRACKS && job->id == 2;
-	const char *title = job->kind == JOB_FAV_ALBUMS ? tr("favourite_albums") :
-		job->kind == JOB_FAV_TRACKS ? tr("favourite_tracks") :
-		job->kind == JOB_SAVED_ALBUMS ? tr("tidal_saved_for_later") : job->text[0] ? job->text : tr(job->kind == JOB_KEPT_ALBUMS ? "tidal_downloads" : "tidal");
+	const char *title = job->kind == JOB_FAV_ALBUMS ? tr("favourite_albums") : job->kind == JOB_FAV_TRACKS ? tr("favourite_tracks") :
+		job->kind == JOB_SAVED_ALBUMS ? tr("tidal_saved_for_later") : job->text[0] ? job->text :
+		tr(job->kind == JOB_KEPT_ALBUMS ? "tidal_downloads" : job->kind == JOB_KEPT_ARTISTS ? "artists" : job->kind == JOB_KEPT_TRACKS ? "tidal_tracks" : "tidal");
 	snprintf(result_title, sizeof(result_title), "%.159s", title);
 	memcpy(cache_result_rows(job->kind), entry->rows, cache_row_size(job->kind) * entry->count);
 	page_more = false; // Do not append a page while replacing the visible snapshot.

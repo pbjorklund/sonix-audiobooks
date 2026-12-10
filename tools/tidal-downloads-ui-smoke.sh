@@ -736,7 +736,7 @@ covers_before=$(grep -c 'cover: decoded jpeg\|cover: decoded progressive jpeg' "
 click 240 320
 shot album-tracks
 covers_after=$(grep -c 'cover: decoded jpeg\|cover: decoded progressive jpeg' "$WORK/player.log" || true)
-[[ $((covers_after - covers_before)) == 1 ]] || { printf 'Expected one decode for the shared album cover.\n' >&2; exit 1; }
+[[ $covers_after == "$covers_before" ]] || { printf 'Expected the album tracks to reuse the cached thumbnail.\n' >&2; exit 1; }
 assert_label album-tracks 'Track 21'
 ffmpeg -v error -i "$WORK/album-tracks.png" -pix_fmt rgb24 -f rawvideo - | python3 -c '
 import sys

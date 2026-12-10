@@ -13,7 +13,7 @@ static atomic_int fetches, decodes, blocked, unblock;
 static const char source[] = "https://fixture.invalid/cover.jpg";
 static const char qobuz, podcast;
 static const char album[] = "https://resources.tidal.com/images/art/id/1280x1280.jpg";
-static const char small[] = "https://resources.tidal.com/images/art/id/80x80.jpg";
+static const char small[] = "https://resources.tidal.com/images/art/id/160x160.jpg";
 void cover_clear_list_thumbnails(void) {}
 bool cover_cached_tidal_thumbnail(const char *key, cover_image_t *out) { (void)key; (void)out; return false; }
 void cover_store_tidal_thumbnail(const char *key, const cover_image_t *image) { assert(!strncmp(key,"tidal1:60:",10) && image->pixels); }
@@ -25,6 +25,8 @@ bool http_get(const char *url, char **out, size_t *len, size_t limit, int timeou
 	if (!strcmp(url, "https://fixture.invalid/stalled")) {
 		blocked = 1;
 		while (!unblock) nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+	} else if (!strcmp(url, "https://resources.tidal.com/images/art/id/80x80.jpg")) {
+		return false; // Some TIDAL covers do not have an 80px rendition.
 	} else assert(!strcmp(url, source) || !strcmp(url, small));
 	fetches++;
 	*out = strdup("fixture");
@@ -102,8 +104,10 @@ int main(int argc, char **argv) {
 	unblock = 1;
 	first = take(&qobuz, 0);
 	cover_free(&first);
+	int before = fetches;
 	qobuzart_request_album(&qobuz, 0, album, 60);
 	first = take(&qobuz, 0);
+	assert(fetches == before + 1);
 	cover_free(&first);
 	qobuzart_clear();
 	return 0;

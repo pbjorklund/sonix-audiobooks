@@ -225,12 +225,12 @@ static void *worker_main(void *arg) {
 			found = cover_list_thumbnail(url, size, &image);
 		} else if (!found && art_path(url, path, sizeof(path))) {
 			struct stat st;
-			// Use existing full-size files offline. On a cold miss, fetch the
-			// album CDN's small rendition under its own key, not the player-art key.
+			// Reuse full-size files offline. On a cold miss, cache the 160px
+			// rendition separately: some covers have no 80px rendition.
 			char small[QOBUZART_URL_MAX];
 			const char *end = strrchr(url, '/'), *source = url;
 			if (tidal_album && !strncmp(url, cdn, sizeof(cdn)-1) && end && stat(path, &st) != 0 &&
-				snprintf(small, sizeof(small), "%.*s/80x80.jpg", (int)(end-url), url) < (int)sizeof(small)) {
+				snprintf(small, sizeof(small), "%.*s/160x160.jpg", (int)(end-url), url) < (int)sizeof(small)) {
 				source = small;
 				art_path(source, path, sizeof(path));
 			}
