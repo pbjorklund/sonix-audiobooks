@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "abs_episode_playback.h"
+#include "src/system/library/audiobookdb.h"
 #include "src/system/playback/device_state.h"
 
 static int by_show(const void *a, const void *b) {
@@ -52,6 +53,45 @@ static bool remove_unless_playing(const abs_episode_removal_t *inventory, const 
 	const char *in_use = abs_episode_playback_local_in_use(state.current_file, local, sizeof(local)) ? local : state.current_file;
 	return current_card(inventory, op) &&
 		abs_episode_download_remove(inventory->server, inventory->owner, id->show, id->episode, in_use);
+}
+
+static bool remove_played(const abs_episode_manifest_t *id, unsigned generation) {
+	device_state_t state;
+	char local[SONIX_LINKED_PATH_MAX];
+	device_state_get(&state);
+	const char *in_use = state.status == AUDIO_STATUS_STOPPED ? NULL :
+		abs_episode_playback_local_in_use(state.current_file, local, sizeof(local)) ? local : state.current_file;
+	abs_episode_checkpoint_t checkpoint;
+	return !abs_episode_playback_active(id) && audiobookdb_episode_get(id, &checkpoint, NULL) && checkpoint.finished &&
+		generation && generation == abs_download_card_generation() &&
+		abs_episode_download_remove(id->server, id->owner, id->show, id->episode, in_use);
+}
+
+bool abs_episode_cleanup_played(const abs_episode_manifest_t *id) {
+	return remove_played(id, abs_download_card_generation());
+}
+
+bool abs_episode_cleanup_synced(const char *server, const char *owner, const char *show, const char *episode,
+	long long updated_ms, unsigned card_generation, http_op_t *op) {
+	if (updated_ms <= 0 || !card_generation || card_generation != abs_download_card_generation() || http_op_cancelled(op)) return false;
+	abs_episode_manifest_t id;
+	char audio[SONIX_LINKED_PATH_MAX];
+	if (!abs_episode_download_path(server, owner, show, episode, &id, audio, sizeof(audio)) || abs_episode_playback_active(&id)) return false;
+	abs_episode_checkpoint_t base = {.identity = id};
+	unsigned generation;
+	bool exists = audiobookdb_episode_get(&id, &base, &generation);
+	// A locally finished checkpoint can stay pending for upload.
+	if (exists && base.dirty) return base.finished && !http_op_cancelled(op) && remove_played(&id, card_generation);
+	if (exists && (base.updated_ms > updated_ms || (base.updated_ms == updated_ms && !base.finished))) return false;
+	if (!exists || !base.finished || base.updated_ms != updated_ms) {
+		abs_episode_checkpoint_t next = base;
+		next.seconds = next.duration = id.duration;
+		next.finished = true;
+		next.updated_ms = updated_ms;
+		if (http_op_cancelled(op) || card_generation != abs_download_card_generation() ||
+			!audiobookdb_episode_apply(generation, &base, &next)) return false;
+	}
+	return !http_op_cancelled(op) && remove_played(&id, card_generation);
 }
 
 int abs_episode_cleanup_deleted(const abs_auth_snapshot_t *auth, const char *owner, http_op_t *op) {

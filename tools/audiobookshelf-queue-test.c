@@ -1312,10 +1312,12 @@ static void test_lifecycle(void) {
 	long long b2 = enqueue_book("t2", "Transitions 2");
 	long long b3 = enqueue_book("t3", "Transitions 3");
 
-	// Pause/cancel while QUEUED: immediate and durable (§8.1).
+	CHECK(abs_download_next(b3, err, sizeof(err)), "prioritize queued: %s\n", err);
+	abs_download_snapshot_t order __attribute__((cleanup(abs_download_snapshot_release))) = {0};
+	CHECK(abs_download_snapshot(&order) && order.job_count == 3 && order.jobs[0].id == b3 && order.jobs[1].id == b1 && order.jobs[2].id == b2, "queued order after priority change\n");
 	CHECK(abs_download_pause(b2, err, sizeof(err)), "pause queued: %s\n", err);
 	CHECK(job_state(b2) == ABS_DL_PAUSED, "pause state\n");
-	CHECK(!abs_download_busy(), "paused job keeps busy\n");
+	CHECK(!abs_download_busy() && !abs_download_next(b2, err, sizeof(err)), "paused job became active or was reprioritized\n");
 	CHECK(abs_download_resume(b2, err, sizeof(err)), "resume: %s\n", err);
 	CHECK(job_state(b2) == ABS_DL_QUEUED, "resume state\n");
 	CHECK(abs_download_pause(b2, err, sizeof(err)), "re-pause\n");
@@ -1328,8 +1330,6 @@ static void test_lifecycle(void) {
 		CHECK(snap.jobs[i].id != b3, "removed job still in the mirror\n");
 	}
 
-	// Active flow: FETCHING resolves auth then identity; DOWNLOADING commits
-	// file records only after each transfer's rename (§8.2 step 4).
 	pump_until(b1, ABS_DL_FETCHING);
 	pump_until(b1, ABS_DL_DOWNLOADING);
 	CHECK(abs_download_busy(), "active job must be busy\n");

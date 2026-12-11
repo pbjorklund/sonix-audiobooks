@@ -55,7 +55,7 @@ MEDIA="$WORK/media/episode.$FORMAT"
 mux=()
 if [[ $FORMAT == m4a && ${SONIX_PODCAST_SMOKE_FASTSTART:-0} == 1 ]]; then mux=(-movflags +faststart); fi
 ffmpeg -nostdin -loglevel error -f lavfi -i 'sine=frequency=440:duration=36' -c:a "$codec" -b:a 128k "${mux[@]}" "$MEDIA"
-if [[ ${SONIX_PODCAST_SMOKE_NEXT:-0} == 1 ]]; then touch "$WORK/media/two-podcast-episodes"; fi
+if [[ ${SONIX_PODCAST_SMOKE_NEXT:-0} == 1 || ${SONIX_PODCAST_SMOKE_SHOW_REFRESH:-0} == 1 ]]; then touch "$WORK/media/two-podcast-episodes"; fi
 if [[ ${SONIX_PODCAST_SMOKE_NEXT:-0} == large ]]; then touch "$WORK/media/large-podcast-show"; fi
 if [[ ${SONIX_PODCAST_SMOKE_SHOW_FILTERS:-0} == 1 ]]; then touch "$WORK/media/show-progress-fixture"; fi
 if [[ ${SONIX_PODCAST_SMOKE_NO_DATE:-0} == 1 ]]; then touch "$WORK/media/podcast-no-date"; fi
@@ -209,6 +209,8 @@ click_show_control() {
         *) fail "Unknown show control: $1" ;;
     esac
 }
+# shellcheck source=tools/audiobookshelf-podcast-refresh-check.sh
+if [[ ${SONIX_PODCAST_SMOKE_SHOW_REFRESH:-0} == 1 ]]; then source "$ROOT/tools/audiobookshelf-podcast-refresh-check.sh"; exit 0; fi
 if [[ ${SONIX_PODCAST_SMOKE_SHOW_FILTERS:-0} == 1 ]]; then
     click 250 393 1
     wait_for 'show episode list' request 'GET /api/items/pod-41?expanded=1 '
@@ -288,34 +290,8 @@ click 250 307 1.2
 wait_for latest request 'GET /api/libraries/lib-pod-2/recent-episodes?'
 # shellcheck source=tools/audiobookshelf-nav-cache-check.sh
 if [[ ${SONIX_PODCAST_SMOKE_NAV_CACHE:-0} == 1 ]]; then source "$ROOT/tools/audiobookshelf-nav-cache-check.sh"; exit 0; fi
-if [[ ${SONIX_PODCAST_SMOKE_FILTERS:-0} == 1 ]]; then
-    shot latest-unheard
-    tesseract "$WORK/latest-unheard.png" stdout 2>/dev/null | grep -F 'Episode 001' >/dev/null ||
-        fail 'Latest To hear did not render the unfinished episode'
-    PORT="$PORT" TOKEN="$TOKEN" python3 - <<'PY'
-import os
-from urllib.request import Request, urlopen
-url = f"http://127.0.0.1:{os.environ['PORT']}/api/me/progress/pod-41/pod41-ep-001"
-with urlopen(Request(url, method='PATCH', data=b'{"currentTime":36,"duration":36,"isFinished":true}', headers={
-    'Authorization': 'Bearer ' + os.environ['TOKEN'], 'Content-Type': 'application/json'})) as response:
-    assert response.status in (200, 204)
-PY
-    click 180 195 .5
-    shot latest-filter-menu
-    click 220 359 1
-    wait_for 'heard episode loaded outside the recent-unheard endpoint' request 'GET /api/podcasts/pod-41/episode/pod41-ep-001 '
-    shot latest-heard
-    tesseract "$WORK/latest-heard.png" stdout 2>/dev/null | grep -F 'Episode 001' >/dev/null ||
-        fail 'Latest Heard did not render the completed episode'
-    click 180 195 .5
-    click 220 289 1
-    shot latest-unheard-after-mark
-    unheard_text=$(tesseract "$WORK/latest-unheard-after-mark.png" stdout 2>/dev/null)
-    [[ $unheard_text == *'To hear'* && $unheard_text != *'Episode 001'* ]] ||
-        fail 'Latest To hear did not exclude the completed episode'
-    printf 'Podcast Latest moved a completed episode from To hear to Heard.\n'
-    exit 0
-fi
+# shellcheck source=tools/audiobookshelf-podcast-refresh-check.sh
+if [[ ${SONIX_PODCAST_SMOKE_FILTERS:-0} == 1 || ${SONIX_PODCAST_SMOKE_FINISH:-0} == local || ${SONIX_PODCAST_SMOKE_FINISH:-0} == mark ]]; then source "$ROOT/tools/audiobookshelf-podcast-refresh-check.sh"; exit 0; fi
 if [[ ${SONIX_PODCAST_SMOKE_ART:-0} == 1 ]]; then
     shot latest-art
     assert_show_art latest-art 3000
@@ -696,10 +672,6 @@ PY
     shot reconnect-detail
     art_offset=0
     if [[ ${SONIX_PODCAST_SMOKE_ART:-0} == 1 ]]; then art_offset=140; fi
-    click 250 "$((277 + art_offset))" 1
-    expect_remote 36 1
-    click 250 "$((277 + art_offset))" 1
-    expect_remote 0 0
     PORT="$PORT" TOKEN="$TOKEN" python3 - <<'PY'
 import os
 from urllib.request import Request, urlopen
@@ -755,7 +727,7 @@ PY
     progress_after_removal=$(sqlite3 -cmd '.timeout 500' "$DB" 'select seconds, finished from ABS_EPISODE_PROGRESS')
     [[ $progress_after_removal == "$progress_before_removal" ]] ||
         fail 'removing the download changed the episode checkpoint'
-    printf 'Podcast sync passed: lost history reply, offline upload, heard/unheard, local resume, and removal preserving progress.\n'
+    printf 'Podcast sync passed: lost history reply, offline upload, local resume, and removal preserving progress.\n'
 fi
 if [[ ${SONIX_PODCAST_SMOKE_RSS:-0} == 1 ]]; then
     click 43 56

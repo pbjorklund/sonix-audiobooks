@@ -7,6 +7,7 @@
 
 #include "abslist.h"
 #include "src/gui/fonts/fonts.h"
+#include "src/gui/library/filespage.h"
 #include "src/gui/shell/download_progress.h"
 #include "src/gui/shell/popover.h"
 #include "src/gui/shell/settingsrow.h"
@@ -50,6 +51,7 @@ typedef enum {
 	QUEUE_ACT_CANCEL,
 	QUEUE_ACT_REMOVE,
 	QUEUE_ACT_RETRY,
+	QUEUE_ACT_NEXT,
 	QUEUE_ACT_COUNT
 } queue_action_t;
 
@@ -59,6 +61,7 @@ static const char *const action_keys[QUEUE_ACT_COUNT] = {
 	[QUEUE_ACT_CANCEL] = "audiobookshelf_queue_cancel",
 	[QUEUE_ACT_REMOVE] = "audiobookshelf_queue_remove",
 	[QUEUE_ACT_RETRY] = "audiobookshelf_queue_retry",
+	[QUEUE_ACT_NEXT] = "queue_add_next",
 };
 
 static const char *const state_keys[ABS_DL_STATE_COUNT] = {
@@ -74,9 +77,7 @@ static const char *const state_keys[ABS_DL_STATE_COUNT] = {
 	[ABS_DL_CANCELLED] = "abs_queue_cancelled",
 };
 
-// Per-row menu. PAUSING and FINALIZING are worker-owned transitional states
-// with no permitted action (§8.1); every other state offers at most two.
-#define QUEUE_ROW_ACTIONS_MAX 2
+#define QUEUE_ROW_ACTIONS_MAX 3
 
 // Popover action closures. One popover exists at a time, so a small static
 // pool carries the job id + action from the menu build to the invocation —
@@ -87,7 +88,7 @@ typedef struct {
 } queue_action_cell_t;
 #define QUEUE_ACTION_CELLS QUEUE_ROW_ACTIONS_MAX
 
-static lv_obj_t *queue_screen;
+static lv_obj_t *queue_screen, *book_files_row;
 static bool podcasts_only;
 static lv_obj_t *content;
 static abs_list_t *list;
@@ -120,6 +121,7 @@ lv_obj_t *audiobookshelfqueue_screen(void) {
 static void open_queue(bool podcasts) {
 	if (!queue_screen) return;
 	podcasts_only = podcasts;
+	lv_obj_set_hidden(book_files_row, podcasts);
 	lv_label_set_text(settingsrow_page_title(queue_screen), tr(podcasts ? "abs_podcast_transfer_queue" : "abs_book_downloads"));
 	switch_screen(queue_screen);
 }
@@ -140,6 +142,8 @@ static void queue_row_click(void *user, int index, lv_obj_t *row) {
 	int offers = 0;
 	switch (job->state) {
 	case ABS_DL_QUEUED:
+		actions[offers++] = QUEUE_ACT_NEXT;
+		/* fall through */
 	case ABS_DL_FETCHING:
 	case ABS_DL_DOWNLOADING:
 	case ABS_DL_WAITING_NETWORK:
@@ -193,6 +197,9 @@ static void queue_action_cb(void *user) {
 		break;
 	case QUEUE_ACT_RETRY:
 		ok = abs_download_retry(cell->job_id, error, sizeof(error));
+		break;
+	case QUEUE_ACT_NEXT:
+		ok = abs_download_next(cell->job_id, error, sizeof(error));
 		break;
 	default:
 		return;
@@ -361,6 +368,11 @@ static void queue_screen_delete_cb(lv_event_t *e) {
 	}
 }
 
+static void open_book_files_cb(lv_event_t *e) {
+	(void)e;
+	if (!filespage_open_subfolder("Audiobooks/Audiobookshelf")) toast_error("audiobookshelf_queue_none");
+}
+
 void audiobookshelfqueue_init(gui_config_t *cfg) {
 	queue_screen = lv_obj_create(NULL);
 	content = settingsrow_page(queue_screen, cfg, "abs_book_downloads");
@@ -391,6 +403,7 @@ void audiobookshelfqueue_init(gui_config_t *cfg) {
 	};
 	list = abs_list_create(&cfg_list);
 	abs_list_note(list, tr("audiobookshelf_queue_none"));
+	book_files_row = settingsrow_add(content, "abs_manage_book_files", NULL, open_book_files_cb, NULL);
 
 	poll_timer = lv_timer_create(poll_timer_cb, ABS_QUEUE_POLL_MS, NULL);
 	lv_timer_pause(poll_timer); // ticks only while the screen is loaded

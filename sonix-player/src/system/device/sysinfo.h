@@ -108,6 +108,7 @@ typedef struct {
 
 // false when there is no card or it cannot be queried.
 bool sysinfo_sd_usage(sysinfo_storage_t *out);
+bool sysinfo_sd_space_low(const sysinfo_storage_t *usage);
 
 // "12.3 GB", "512 MB", "48 KB". Decimal point rather than comma: it is the same
 // string in all five languages and does not pass through tr().

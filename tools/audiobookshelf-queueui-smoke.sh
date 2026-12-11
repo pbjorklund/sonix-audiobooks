@@ -434,20 +434,23 @@ wait_for "clear finished to free the terminal rows" 40 terminal_clear
 	fail "clear-finished touched completed user media (§8.4: never delete user media automatically)"
 [[ -s "$MANIFEST" ]] || fail "clear-finished removed the manifest"
 wait_for "the imported checkpoint to survive the clear" 10 resume_30s
-# The wrong-length row (WAITING_NETWORK) is non-terminal and survives the
-# clear; cancel it, then Remove it: the queue is empty again.
+# The waiting transfer survives the clear; cancel it, then clear the terminal row.
 click 236 200 0.4                   # the WAITING row is now the top row
 sleep 0.5
 click 236 365 0.5                   # the popover: Cancel
 wait_for "the wait row cancelled" 40 is_state 1 CANCELLED
-click 236 200 0.4
-sleep 0.5
-click 236 365 0.5                   # the popover: Remove
+click 236 200 0.4                   # Clear finished returns after cancellation
 wait_for "an empty queue" 40 count_is 0
 shot "$WORK/queue-cleared.png"
+manage_y=$(tesseract "$WORK/queue-cleared.png" stdout --psm 11 tsv 2>/dev/null |
+	awk -F '	' '$12 == "Manage" {print int($8+$10/2-50); exit}')
+[[ -n $manage_y ]] || fail 'could not manage book files after clearing the queue'
+click 250 "$manage_y" 1
+shot "$WORK/queue-book-files.png"
+tesseract "$WORK/queue-book-files.png" stdout --psm 11 2>/dev/null | grep -Eq 'abs-[a-f0-9]' ||
+	fail 'Manage book files did not open the Audiobookshelf directory'
 
-# ------------- P8: close the screen; the coalescing line ----------------
-click 43 88 0.5                     # back: the screen unloads and logs its counts
+# ------------- P8: the screen unloaded and logged its counts -----------
 wait_for "the coalescing log line" 60 grep -q "queue screen closed after" "$WORK/player.log"
 LINE=$(grep "queue screen closed after" "$WORK/player.log" | tail -n 1)
 TICKS=$(sed -E 's/.* after ([0-9]+) poll ticks.*/\1/' <<<"$LINE")

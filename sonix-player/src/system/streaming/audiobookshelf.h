@@ -137,7 +137,7 @@ typedef struct {
 } abs_episode_row_t;
 // Returns whether a verified server progress snapshot was applied. Local badges may still be set on false.
 bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *owner,
-	abs_episode_row_t *rows, int count, http_op_t *op, bool online);
+	abs_episode_row_t *rows, int count, http_op_t *op, bool online, bool remove_played);
 
 int audiobookshelf_podcast_shows(const abs_auth_snapshot_t *auth, const char *library,
 	const char *search, int page, int order, audiobookshelf_item_t *out, int cap, bool *more, http_op_t *op);

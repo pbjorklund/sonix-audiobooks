@@ -3,7 +3,7 @@
 #include "abs_profiles.h"
 #include "abs_sync.h"
 #include "abs_show_reader.h"
-#include "abs_episode_card.h"
+#include "abs_episode_cleanup.h"
 #include "abs_episode_playback.h"
 #include "abs_cover.h"
 #include <fcntl.h>
@@ -1530,14 +1530,14 @@ static void apply_episode_state(const char *episode, double seconds, bool finish
 }
 
 bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *owner,
-	abs_episode_row_t *rows, int count, http_op_t *op, bool online) {
-	if (!auth || !owner || !owner[0] || !rows || count < 0) return false;
+	abs_episode_row_t *rows, int count, http_op_t *op, bool online, bool remove_played) {
+	if (!auth || !owner || !owner[0] || count < 0 || (count && !rows)) return false;
+	unsigned generation = remove_played ? abs_download_card_generation() : 0;
 	char *body = NULL, verified[ABS_ID_MAX];
 	json_doc_t doc;
 	bool parsed = online && api_request_with(auth->server, auth->token, "/api/me", NULL, &body, 10, NULL, op) &&
 		!http_last_truncated() && body && json_parse(body, &doc);
-	// Full-show rows share an identity scope. Index them once without changing
-	// display order, then read their saved checkpoints in one SQLite query.
+	// Index full-show rows for the batched local checkpoint lookup.
 	episode_state_rows_t index = {.count = count};
 	bool single_show = count > 0;
 	for (int i = 1; i < count && single_show; i++) single_show = !strcmp(rows[i].show_id, rows[0].show_id);
@@ -1557,6 +1557,8 @@ bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *
 				if (!abs_json_segment(&doc, at, "episodeId", episode) ||
 					!abs_json_segment(&doc, at, "libraryItemId", show)) continue;
 				bool finished = json_obj_bool(&doc, at, "isFinished", false);
+				if (generation && finished) abs_episode_cleanup_synced(auth->server, owner, show, episode,
+					json_obj_llong(&doc, at, "lastUpdate", 0), generation, op);
 				double seconds = json_double(&doc, json_get(&doc, at, "currentTime"), 0);
 				if (index.rows) {
 					if (!strcmp(rows[0].show_id, show)) apply_episode_state(episode, seconds, finished, false, &index);
@@ -1581,8 +1583,6 @@ bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *
 		abs_episode_manifest_t id = {0};
 		strcpy(id.server, auth->server); strcpy(id.owner, owner);
 		strcpy(id.show, rows[i].show_id); strcpy(id.episode, rows[i].episode_id);
-		// The list checks the card for visible rows only. Walking the SD path
-		// for every episode here makes an entire large show wait on filesystem I/O.
 		abs_episode_checkpoint_t s;
 		if (audiobookdb_episode_get(&id, &s, NULL) && (!got_snapshot || s.dirty)) {
 			rows[i].finished = s.finished;

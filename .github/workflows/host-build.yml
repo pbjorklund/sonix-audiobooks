@@ -69,6 +69,8 @@ jobs:
           SONIX_PODCAST_SMOKE_FORMAT=m4a tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_INTERRUPT=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_FINISH=1 tools/audiobookshelf-podcast-smoke.sh
+          SONIX_PODCAST_SMOKE_FINISH=local tools/audiobookshelf-podcast-smoke.sh
+          SONIX_PODCAST_SMOKE_FINISH=mark tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_SYNC=1 SONIX_PODCAST_SMOKE_ART=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_FILTERS=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_NAV_CACHE=1 tools/audiobookshelf-podcast-smoke.sh
@@ -80,10 +82,18 @@ jobs:
           SONIX_PODCAST_SMOKE_SLEEP=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_NEXT=large tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_SHOW_FILTERS=1 tools/audiobookshelf-podcast-smoke.sh
+          SONIX_PODCAST_SMOKE_SHOW_REFRESH=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_FROM_MUSIC=1 SONIX_PODCAST_SMOKE_ART=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_FROM_MUSIC=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_HANDOFF=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_HANDOFF=1 SONIX_PODCAST_SMOKE_FASTSTART=1 SONIX_PODCAST_SMOKE_FORMAT=m4a tools/audiobookshelf-podcast-smoke.sh
+      - name: Check the SD low-space threshold
+        working-directory: ${{ github.workspace }}
+        run: |
+          cc -std=gnu11 -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
+            -I sonix-player -I sonix-player/lvgl/include tools/sd-space-test.c \
+            sonix-player/src/system/device/sysinfo.c -Wl,--gc-sections -o /tmp/sonix-sd-space-test
+          /tmp/sonix-sd-space-test
       - name: Check shared streaming artwork loader
         working-directory: ${{ github.workspace }}
         run: |

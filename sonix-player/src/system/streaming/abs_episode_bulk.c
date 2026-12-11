@@ -43,7 +43,7 @@ bool abs_episode_queue_unfinished(const abs_auth_snapshot_t *auth, const char *o
 	if (show[0]) {
 		abs_episode_row_t *rows = NULL;
 		int count = audiobookshelf_show_episodes(auth, show, op, &rows, NULL);
-		bool ok = count == 0 || (count > 0 && audiobookshelf_episode_badges(auth, owner, rows, count, op, true) &&
+		bool ok = count == 0 || (count > 0 && audiobookshelf_episode_badges(auth, owner, rows, count, op, true, false) &&
 			queue_rows(auth, owner, library, rows, count, false, op, card, queued));
 		free(rows);
 		return ok;

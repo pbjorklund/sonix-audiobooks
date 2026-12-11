@@ -33,10 +33,7 @@
 
 lv_obj_t *filespage_screen;
 
-// The tap a gesture ends with is not a tap. LVGL sends CLICKED to whatever the
-// finger was on when it lifted, and for a swipe-back that is the row the swipe
-// began on, so a tap handler has to ignore a click that closed a drag. Same
-// guard the browser, the media lists and the grid pages use.
+// LVGL can emit CLICKED when a swipe ends on a row.
 static bool gesture_not_tap(void) {
 	return player_sheet_drag_active() || switcher_back_drag_active() || coverflow_drag_active();
 }
@@ -49,15 +46,7 @@ static bool gesture_not_tap(void) {
 #define MAX_ENTRIES 2000
 #define PATH_MAX_LEN 640
 
-// The listing is built a screenful at a time, for the reason the chapter list
-// gives in ebookreader.c: every row is a card with a glyph and two labels, and
-// LVGL measures all of them before it can draw the first. What the reader is
-// waiting for is the first six.
-//
-// It matters more here than there, because a row also costs a stat() on the
-// card to find out how big the file is -- and a stat on a slow card, two
-// thousand times, is a folder that takes seconds to open. Built this way, it is
-// a stat for each row that is actually on screen.
+// Build rows on demand so the first screen needs only a handful of SD stat calls.
 #define ROWS_FIRST 14
 #define ROWS_MORE 14
 
@@ -1176,6 +1165,20 @@ void filespage_open(void) {
 	switch_screen(filespage_screen);
 }
 
+bool filespage_open_subfolder(const char *relative) {
+	char candidate[sizeof(path)];
+	if (!root_path[0] || !storage_card_attached() ||
+		(size_t)snprintf(candidate, sizeof(candidate), "%s/%s", root_path, relative) >= sizeof(candidate)) return false;
+	char *root = realpath(root_path, NULL), *folder = realpath(candidate, NULL);
+	struct stat st;
+	bool ok = root && folder && path_is_within(folder, root) && stat(folder, &st) == 0 && S_ISDIR(st.st_mode) &&
+		strlen(root_path) + strlen(folder + strlen(root)) < sizeof(path);
+	if (ok) snprintf(path, sizeof(path), "%s%s", root_path, folder + strlen(root));
+	free(folder); free(root);
+	if (ok) switch_screen(filespage_screen);
+	return ok;
+}
+
 void filespage_init(gui_config_t *cfg) {
 	snprintf(root_path, sizeof(root_path), "%s", cfg->sd_root_path ? cfg->sd_root_path : "/");
 	snprintf(path, sizeof(path), "%s", root_path);
@@ -1184,8 +1187,6 @@ void filespage_init(gui_config_t *cfg) {
 	title_label = settingsrow_title(filespage_screen, cfg, "file_explorer");
 	settingsrow_title_corner_slots(title_label, cfg, 1);
 
-	// The one thing on this page that is about the folder rather than about an
-	// entry in it, so it is a corner button and not a row of the menu.
 	lv_obj_t *newdir_btn = lv_btn_create(filespage_screen);
 	lv_obj_set_size(newdir_btn, 56, 56);
 	lv_obj_align(newdir_btn, LV_ALIGN_TOP_RIGHT, -cfg->padding, cfg->padding + cfg->top_bar_height);
@@ -1214,8 +1215,6 @@ void filespage_init(gui_config_t *cfg) {
 	lv_obj_set_style_pad_gap(file_list, 8, 0);
 	lv_obj_set_scroll_dir(file_list, LV_DIR_VER);
 	lv_obj_set_flex_flow(file_list, LV_FLEX_FLOW_COLUMN);
-	// Set here and not in the row builder: an empty folder creates no rows, and
-	// the page still has to answer the swipe back.
 	lv_obj_set_event_bubble(file_list, true);
 	lv_obj_add_event_cb(file_list, list_scrolled_cb, LV_EVENT_SCROLL, NULL);
 

@@ -2,6 +2,13 @@
 
 All entries here are specific to Sonix Audiobooks. The project also inherits ongoing work from [Sonix Player](https://github.com/Tartarus6/sonix-player); upstream changes are not repeated line-by-line here.
 
+## Sonix Audiobooks 1.3.1.28 (2026-12-11)
+
+- **Podcast Downloads:** Opening the show list no longer checks every episode on the card. Opening an individual show still lists its downloaded episodes.
+- **Audiobookshelf podcasts:** Use **Refresh** on the Podcasts home screen to sync heard status. Completed or marked-heard episodes can free their SD copies without losing listening progress. **Remove played downloads** is still available.
+- **Book downloads:** **Manage book files** opens the on-card Audiobookshelf directory. Choose **Next** on a queued transfer to move it to the front without interrupting the active transfer.
+- **SD card:** The player warns at 5% free space or less.
+
 ## Sonix Audiobooks 1.3.1.27 (2026-12-10)
 
 - **TIDAL:** Favourite albums use a cover size available for more albums, even when the music isn't downloaded. Returning to the cached Artists or Tracks list in Downloads keeps the correct title.

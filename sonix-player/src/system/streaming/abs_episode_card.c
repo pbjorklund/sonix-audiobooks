@@ -378,8 +378,8 @@ static int scan_downloads(const char *server, const char *owner, const char *sho
 			}
 			if (!show) {
 				if (!group.show_id[0]) strcpy(group.show_id, m.show);
-				if (!group.title[0] && m.show_title[0]) strcpy(group.title, m.show_title);
-				continue;
+				if (m.show_title[0]) { strcpy(group.title, m.show_title); break; }
+				continue; // Older manifests may not have a show title.
 			}
 			abs_episode_row_t row = {.duration = m.duration, .published_ms = m.published_ms, .downloaded = true};
 			abs_episode_checkpoint_t checkpoint;

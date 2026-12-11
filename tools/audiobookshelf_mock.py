@@ -423,7 +423,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/me":
             payload = {"id": f"fixture-{credential_id}"}
-            if self.podcast_smoke:
+            if self.podcast_smoke and not (self.media_dir / "omit-podcast-progress").exists():
                 state, episode = progress.get("pod-41/pod41-ep-001")
                 payload["mediaProgress"] = [dict(episode, libraryItemId="pod-41", episodeId="pod41-ep-001")] if state == "value" else []
                 if (self.media_dir / "large-podcast-show").exists():

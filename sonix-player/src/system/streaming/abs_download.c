@@ -1404,9 +1404,7 @@ bool abs_download_resume(long long job_id, char *error, size_t error_size) {
 		pthread_mutex_unlock(&lock);
 		return false;
 	}
-	// §8.1: resume returns a PAUSED job to QUEUED. Completed files recorded by
-	// the queue are skipped; the interrupted current file restarts at byte
-	// zero. User resume bypasses the WAITING_NETWORK backoff by design.
+	// Resume skips completed files and restarts the interrupted file.
 	if (j->state != ABS_DL_PAUSED) {
 		snprintf(error, error_size, "Only a paused download can be resumed");
 	} else {
@@ -1415,9 +1413,7 @@ bool abs_download_resume(long long job_id, char *error, size_t error_size) {
 		j->error[0] = '\0';
 		ok = apply_job_locked(j);
 		if (ok) {
-			// User action (§8.4): resuming past a card-full pause records the
-			// user's space recovery, and telling us the road ahead is clear
-			// lifts a network stall; a fresh failure re-pauses either.
+			// Explicit resume retries after storage or network trouble.
 			storage_paused = false;
 			wait_blocked = false;
 		}
@@ -1427,8 +1423,24 @@ bool abs_download_resume(long long job_id, char *error, size_t error_size) {
 	return ok;
 }
 
-// Non-active cancel: immediate, deletes job-owned .part files, keeps every
-// completed file (§8.1). Idempotent on CANCELLED rows.
+bool abs_download_next(long long job_id, char *error, size_t error_size) {
+	pthread_mutex_lock(&lock);
+	bool ok = false;
+	if (command_ready_locked(error, error_size)) {
+		sqlite3_stmt *stmt = prepare_locked("UPDATE DOWNLOAD_JOB SET seq=(SELECT MIN(seq)-1 FROM DOWNLOAD_JOB) WHERE id=? AND state='QUEUED'");
+		if (stmt) {
+			sqlite3_bind_int64(stmt, 1, job_id);
+			ok = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1;
+			sqlite3_finalize(stmt);
+		}
+		if (ok) { reload_locked(); cv_signal(); }
+		else snprintf(error, error_size, "Only queued downloads can move to the front");
+	}
+	pthread_mutex_unlock(&lock);
+	return ok;
+}
+
+// Cancel a waiting job without removing any completed audio.
 static bool cancel_inactive_locked(abs_download_job_t *j) {
 	if (j->state == ABS_DL_CANCELLED) {
 		return true;
@@ -1533,16 +1545,7 @@ bool abs_download_remove(long long job_id, char *error, size_t error_size) {
 		pthread_mutex_unlock(&lock);
 		return false;
 	}
-	// §8.1 Remove: the job-owned .part paths resolve from the job's own
-	// non-complete DOWNLOAD_FILE records, so they are gathered BEFORE the
-	// transaction deletes those rows -- the committed order (rows deleted,
-	// then paths resolved inside delete_job_parts_locked) found an already
-	// empty table and every .part outlived its row (caught live by the GUI
-	// queue smoke on a paused mid-file Remove). Unlinking inside the open
-	// transaction is safe: a rolled-back Remove leaves the row behind and the
-	// next attempt truncates a fresh .part from byte zero (§8.1 resume
-	// semantics). Audio, sidecars, covers, manifests, resume state and remote
-	// progress are never touched here (§8.2 file rules).
+	// Drop partial files before their DB rows; preserve completed media and progress.
 	db_exec("BEGIN");
 	delete_job_parts_locked(j);
 	sqlite3_stmt *del = prepare_locked("DELETE FROM DOWNLOAD_FILE WHERE job_id=?");
@@ -1561,10 +1564,7 @@ bool abs_download_remove(long long job_id, char *error, size_t error_size) {
 	if (!ok) {
 		db_exec("ROLLBACK");
 	} else {
-		// The .part cleanup already ran inside the transaction (the §8.1
-		// Remove note above). A rolled-back Remove leaves the row behind and
-		// its current file restarts from byte zero on the next attempt, so
-		// the row is consistent either way (§8.1 resume semantics).
+
 		if (storage_paused) {
 			storage_paused = false;
 		}

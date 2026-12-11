@@ -363,6 +363,8 @@ bool abs_download_pause(long long job_id, char *error, size_t error_size);
 // Resume is the user action that lifts the queue-wide state pauses of §8.4
 // (a card write failure or a network stall); a fresh failure re-applies them.
 bool abs_download_resume(long long job_id, char *error, size_t error_size);
+// Move a queued job ahead of other queued jobs without interrupting the active job.
+bool abs_download_next(long long job_id, char *error, size_t error_size);
 
 // Cancel: stop the active job (ack via PAUSING) or, for non-active jobs,
 // immediately remove any job-owned .part and record CANCELLED. Completed

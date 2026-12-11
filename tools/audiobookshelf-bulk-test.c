@@ -39,8 +39,9 @@ int audiobookshelf_latest_episodes(const abs_auth_snapshot_t *auth, const char *
 }
 
 bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *owner,
-	abs_episode_row_t *rows, int count, http_op_t *op, bool online) {
+	abs_episode_row_t *rows, int count, http_op_t *op, bool online, bool remove_played) {
 	(void)auth; (void)op;
+	assert(!remove_played);
 	assert(online && !strcmp(owner, "owner") && count == CATALOGUE_SIZE);
 	rows[0].in_progress = true;
 	rows[1].finished = true;

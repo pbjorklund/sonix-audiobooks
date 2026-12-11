@@ -190,6 +190,10 @@ const sysinfo_model_t *sysinfo_model_by_panel(int width, int height) {
 // space on the card
 // ---------------------------------------------------------------------------
 
+bool sysinfo_sd_space_low(const sysinfo_storage_t *usage) {
+	return usage->present && usage->total && usage->free <= usage->total / 20;
+}
+
 bool sysinfo_sd_usage(sysinfo_storage_t *out) {
 	if (!out) {
 		return false;

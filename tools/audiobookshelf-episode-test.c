@@ -15,21 +15,25 @@
 static char card[512];
 static unsigned card_generation = 1;
 static bool download_blocked;
+static unsigned download_checks;
 static sqlite3 *progress_db;
 unsigned abs_download_card_generation(void) { return card_generation; }
 bool abs_download_card_path(const char *relative, char *out, size_t cap) {
 	int n = snprintf(out, cap, "%s/%s", card, relative);
 	return n > 0 && (size_t)n < cap;
 }
-bool abs_download_sync_blocked(const char *destination) { (void)destination; return download_blocked; }
+bool abs_download_sync_blocked(const char *destination) { (void)destination; download_checks++; return download_blocked; }
 unsigned audiobookdb_history_generation(void) { return card_generation; }
 void audiobookshelf_episode_progress_wake(void) {}
 bool audiobookdb_episode_save(unsigned generation, const abs_episode_checkpoint_t *value) {
 	return generation == card_generation && abs_episode_progress_save(progress_db, value);
 }
 bool audiobookdb_episode_get(const abs_episode_manifest_t *id, abs_episode_checkpoint_t *out, unsigned *generation) {
-	(void)generation;
+	if (generation) *generation = card_generation;
 	return abs_episode_progress_get(progress_db, id, out);
+}
+bool audiobookdb_episode_apply(unsigned generation, const abs_episode_checkpoint_t *base, const abs_episode_checkpoint_t *value) {
+	return generation == card_generation && abs_episode_progress_apply(progress_db, base, value);
 }
 
 static void fixture_episode(abs_episode_manifest_t *id, char *audio, size_t cap) {
@@ -131,6 +135,29 @@ static void download_groups(sqlite3 *db, const char *work) {
 	free(plan.episodes);
 }
 
+static void groups_skip_remaining_episodes(void) {
+	abs_episode_manifest_t id = {.server = "https://large.test", .owner = "owner", .show = "show-a",
+		.show_title = "Show A", .file = "file", .audio = "audio-0123456789abcdef.mp3", .duration = 100, .bytes = 1};
+	char audio[SONIX_LINKED_PATH_MAX];
+	for (int i = 0; i < 256; i++) {
+		snprintf(id.episode, sizeof(id.episode), "episode-%d", i);
+		fixture_episode(&id, audio, sizeof(audio));
+	}
+	strcpy(id.show, "show-b"); strcpy(id.show_title, "Show B");
+	fixture_episode(&id, audio, sizeof(audio));
+	unsigned before = download_checks;
+	abs_episode_row_t row;
+	bool more;
+	assert(abs_episode_download_list(id.server, id.owner, NULL, ABS_EP_ALL, 0, &row, 1, &more) == 1 && more);
+	assert(!strcmp(row.title, "Show A"));
+	assert(download_checks - before == 2);
+	assert(abs_episode_download_list(id.server, id.owner, NULL, ABS_EP_ALL, 1, &row, 1, &more) == 1 && !more);
+	assert(!strcmp(row.title, "Show B"));
+	abs_episode_removal_t plan = {.server = "https://large.test", .owner = "owner"};
+	assert(abs_episode_download_inventory(&plan, NULL) && plan.count == 257);
+	free(plan.episodes);
+}
+
 static int test_read(void *arg, void *buf, int cap) {
 	const char **left = arg;
 	size_t n = strnlen(*left, cap < 5 ? (size_t)cap : 5);
@@ -199,6 +226,43 @@ static int remaining_show_fetches, deleted_show_fetches;
 void device_state_get(device_state_t *out) {
 	memset(out, 0, sizeof(*out));
 	if (playing_path) snprintf(out->current_file, sizeof(out->current_file), "%s", playing_path);
+}
+
+static void cleanup_played_downloads(void) {
+	const abs_episode_manifest_t local = {.server = "https://played.test", .owner = "owner", .show = "show",
+		.episode = "local", .file = "file", .audio = "audio-0123456789abcdef.mp3", .title = "Episode", .duration = 100, .bytes = 1};
+	abs_episode_manifest_t id = local;
+	char audio[SONIX_LINKED_PATH_MAX], remote[SONIX_LINKED_PATH_MAX], other[SONIX_LINKED_PATH_MAX];
+	fixture_episode(&id, audio, sizeof(audio));
+	assert(!abs_episode_cleanup_played(&id) && access(audio, F_OK) == 0);
+	abs_episode_checkpoint_t progress = {.identity = id, .seconds = 100, .duration = 100, .finished = true, .updated_ms = 100};
+	assert(abs_episode_progress_save(progress_db, &progress));
+	abs_episode_playback_register(audio, &id);
+	assert(!abs_episode_cleanup_played(&id) && access(audio, F_OK) == 0);
+	abs_episode_playback_deactivate();
+	assert(abs_episode_cleanup_played(&id) && access(audio, F_OK) != 0);
+	assert(abs_episode_progress_get(progress_db, &id, &progress) && progress.finished && progress.dirty);
+
+	strcpy(id.episode, "remote");
+	fixture_episode(&id, remote, sizeof(remote));
+	strcpy(id.owner, "other");
+	fixture_episode(&id, other, sizeof(other));
+	strcpy(id.owner, "owner");
+	assert(!abs_episode_cleanup_synced(id.server, id.owner, id.show, id.episode, 200, card_generation + 1, NULL));
+	assert(access(remote, F_OK) == 0 && access(other, F_OK) == 0);
+	abs_episode_playback_register(remote, &id);
+	assert(!abs_episode_cleanup_synced(id.server, id.owner, id.show, id.episode, 200, card_generation, NULL));
+	abs_episode_playback_deactivate();
+	assert(abs_episode_cleanup_synced(id.server, id.owner, id.show, id.episode, 200, card_generation, NULL));
+	assert(access(remote, F_OK) != 0 && access(other, F_OK) == 0);
+	assert(abs_episode_progress_get(progress_db, &id, &progress) && progress.finished && !progress.dirty);
+
+	strcpy(id.episode, "restarted");
+	fixture_episode(&id, remote, sizeof(remote));
+	progress = (abs_episode_checkpoint_t){.identity = id, .seconds = 10, .duration = 100, .updated_ms = 300};
+	assert(abs_episode_progress_save(progress_db, &progress));
+	assert(!abs_episode_cleanup_synced(id.server, id.owner, id.show, id.episode, 200, card_generation, NULL));
+	assert(access(remote, F_OK) == 0);
 }
 
 int audiobookshelf_show_episodes(const abs_auth_snapshot_t *auth, const char *show,
@@ -339,7 +403,9 @@ int main(int argc, char **argv) {
 	assert(abs_history_ack(db, listen.scope, saved.id));
 	assert(abs_history_next(db, "books", &saved) && !strcmp(saved.item, "book"));
 	download_groups(db, argv[1]);
+	groups_skip_remaining_episodes();
 	cleanup_deleted_downloads();
+	cleanup_played_downloads();
 	assert(abs_history_next(db, "books", &saved) && !strcmp(saved.item, "book"));
 	assert(sqlite3_close(db) == SQLITE_OK);
 	puts("ABS episodes: bounded show parsing, server-deleted download cleanup, progress isolation, and history migration passed.");
