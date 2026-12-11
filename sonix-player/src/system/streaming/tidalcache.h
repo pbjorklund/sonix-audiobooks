@@ -207,7 +207,8 @@ bool tidalcache_is_kept(long track_id);
 // list. Returns the number filled (0 at the end of the list).
 int tidalcache_kept_list(tidal_track_t *out, int max, int offset);
 int tidalcache_kept_filtered(tidal_track_t *out, int max, int offset, const char *album, const char *artist);
-int tidalcache_kept_groups(tidal_album_t *out, int max, int offset, bool artists, const char *artist);
+// If should_yield returns true, stop and return -1, not a partial page.
+int tidalcache_kept_groups(tidal_album_t *out, int max, int offset, bool artists, const char *artist, bool (*should_yield)(void));
 bool tidalcache_kept_track(long id, tidal_track_t *out);
 
 // Count complete, kept tracks by album ID in one scan of the card.
@@ -223,6 +224,8 @@ static inline void tidalcache_kept_album_counts(const char *const *ids, int *cou
 
 // Deletes a track's files and sidecars and lifts its keep marker.
 bool tidalcache_remove_track(long track_id);
+// Delete one album’s downloaded and linked audio, excluding playlist-only tracks.
+bool tidalcache_remove_album(const char *album, const char *artist, const char *playing);
 
 // Drops least-recently played NON-KEPT tracks until `bytes` fit under the
 // cache ceiling. Kept tracks are never dropped here.

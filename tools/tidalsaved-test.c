@@ -1,4 +1,5 @@
 #include "src/system/streaming/tidalsaved.h"
+#include "src/system/db/sqlite3.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -28,11 +29,22 @@ int main(int argc, char **argv) {
 	assert(tidalsaved_set(root, &a, false));
 	assert(!tidalsaved_has(root, a.id_text));
 	assert(tidalsaved_list(root, 0, out, 2) == 1 && strcmp(out[0].id_text, b.id_text) == 0);
+	char db[768];
+	assert((size_t)snprintf(db, sizeof(db), "%s/.local/tidal-saved.db", root) < sizeof(db));
+	sqlite3 *legacy;
+	assert(sqlite3_open_v2(db, &legacy, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK);
+	assert(sqlite3_exec(legacy, "CREATE TABLE album_lists_v1(scope,list,pos,id,title,artist,cover,year,tracks,hires,account,more,folder,PRIMARY KEY(scope,list,pos));"
+		"INSERT INTO album_lists_v1 VALUES('legacy',3,-1,'stamp','','','','',0,0,0,0,0),"
+		"('legacy',3,0,'12','Legacy album','','','',1,0,0,0,0)", NULL, NULL, NULL) == SQLITE_OK);
+	sqlite3_close(legacy);
 	bool more=false; char cursor[512];
+	assert(tidalsaved_snapshot_load(root,"legacy",3,out,2,&more,cursor)==1 && !out[0].disk_bytes);
+	a.disk_bytes = UINT64_C(5368709120);
 	assert(tidalsaved_snapshot_store(root,"1:SE",1,&a,1,true,"page2"));
 	assert(tidalsaved_snapshot_load(root,"2:SE",1,out,2,&more,cursor)==-1);
 	assert(tidalsaved_snapshot_load(root,"1:SE",2,out,2,&more,cursor)==-1);
-	assert(tidalsaved_snapshot_load(root,"1:SE",1,out,2,&more,cursor)==1 && more && !strcmp(cursor,"page2") && !strcmp(out[0].artist,a.artist));
+	assert(tidalsaved_snapshot_load(root,"1:SE",1,out,2,&more,cursor)==1 && more && !strcmp(cursor,"page2") && !strcmp(out[0].artist,a.artist) && out[0].disk_bytes == a.disk_bytes);
+	assert(tidalsaved_snapshot_load(root,"legacy",3,out,2,&more,cursor)==1 && !strcmp(out[0].title,"Legacy album"));
 	assert(tidalsaved_snapshot_store(root,"1:SE",1,&a,0,false,NULL));
 	assert(tidalsaved_snapshot_load(root,"1:SE",1,out,2,&more,cursor)==0 && !more);
 	assert(tidalsaved_snapshot_store(root,"1:SE",1,NULL,0,false,NULL));
@@ -47,8 +59,6 @@ int main(int argc, char **argv) {
 	assert(memcmp(ids, actual, sizeof(ids)) == 0);
 	assert(tidalsaved_playlist_set(root, "p1", "Updated", ids + 1, 2));
 	assert(tidalsaved_playlist_tracks(root, "p1", 1, actual, 4) == 1 && actual[0] == 3);
-	char db[768];
-	assert((size_t)snprintf(db, sizeof(db), "%s/.local/tidal-saved.db", root) < sizeof(db));
 	FILE *bad = fopen(db, "wb");
 	assert(bad && fputs("not a database", bad) >= 0 && fclose(bad) == 0);
 	assert(tidalsaved_list(root, 0, out, 2) == -1);

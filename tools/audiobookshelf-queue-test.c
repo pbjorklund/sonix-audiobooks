@@ -822,7 +822,7 @@ static void run_to_done(long long id) {
 	CHECK(strcmp(j->error, "") == 0, "DONE with error: %s\n", j->error);
 	CHECK(j->index_pending == 1 && j->ack_reset_done == 1, "DONE flags wrong (index %d ack %d)\n",
 		  j->index_pending, j->ack_reset_done);
-	CHECK(j->file_count == 0 || j->file_index == j->file_count, "DONE past the last file\n");
+	CHECK(j->file_count == 0 || (j->file_index == j->file_count && j->committed_bytes > 0), "DONE count or committed audio size is wrong\n");
 }
 
 static void file_record(long long job_id, int ordinal, abs_download_file_t *out) {
@@ -908,11 +908,9 @@ static void fork_crash(const char *mode, const char *root, int code) {
 
 static abs_download_file_t f_record; // scratch for file_record checks
 
-// ---------------------------------------------------------------------------
 // 1. Crash/Restart recovery (§8.2 recovery table)
 //    Runs first: children fork before the parent process ever arms the queue,
 //    so the child starts from a clean process image.
-// ---------------------------------------------------------------------------
 
 static void test_crash_download(void) {
 	printf("crash: mid-download... ");
@@ -1105,9 +1103,7 @@ static void test_crash_finalize_fail(void) {
 	printf("ok\n");
 }
 
-// ---------------------------------------------------------------------------
 // 2. Schema (§8.2)
-// ---------------------------------------------------------------------------
 
 static void test_schema(void) {
 	printf("schema... ");
@@ -1157,9 +1153,7 @@ static void test_schema(void) {
 	printf("ok\n");
 }
 
-// ---------------------------------------------------------------------------
 // 3. Growing queue + dedup (§8.1)
-// ---------------------------------------------------------------------------
 
 static void test_capacity_dedup(void) {
 	printf("large queue/dedup... ");
@@ -1252,9 +1246,7 @@ static void test_capacity_dedup(void) {
 	printf("ok\n");
 }
 
-// ---------------------------------------------------------------------------
 // 4. State machine and commands (§8.1)
-// ---------------------------------------------------------------------------
 
 // §8.1 Remove of a PAUSED mid-file job (line 466): the row and the job-owned
 // .part go, completed audio stays. The committed remove resolved .part paths
@@ -1469,17 +1461,24 @@ static void test_lifecycle(void) {
 	CHECK(abs_download_clear_finished_kind(ABS_DL_KIND_BOOK, err, sizeof(err)), "clear finished books: %s\n", err);
 	CHECK(abs_download_episode_state(ereq.server, ereq.owner_id, ereq.item_id, ereq.episode_id) == ABS_DL_DONE,
 		"clearing book jobs removed a podcast job\n");
-	CHECK(abs_download_clear_finished_kind(ABS_DL_KIND_EPISODE, err, sizeof(err)), "clear finished podcasts: %s\n", err);
-	CHECK(abs_download_episode_state(ereq.server, ereq.owner_id, ereq.item_id, ereq.episode_id) == ABS_DL_STATE_COUNT &&
-		file_bytes(ep_final) == 42, "clearing podcast jobs did not preserve published audio\n");
+	long long active = 0, pending = 0;
+	abs_download_enqueue_t first = episode_req("shared-ep", "ep-10", "Episode Ten"), next = episode_req("shared-ep", "ep-11", "Episode Eleven");
+	CHECK(abs_download_enqueue_episode(&first, &active, NULL, err, sizeof(err)), "enqueue active episode\n");
+	pump_until(active, ABS_DL_DOWNLOADING);
+	CHECK(abs_download_enqueue_episode(&next, &pending, NULL, err, sizeof(err)), "enqueue pending episode\n");
+	long long kept_book = enqueue_book("kept-book", "Keep this book job");
+	CHECK(abs_download_clear_podcast_queue() && job_state(active) == ABS_DL_PAUSING, "active episode must acknowledge stop\n");
+	abs_download_pump();
+	abs_download_snapshot_t cleared __attribute__((cleanup(abs_download_snapshot_release))) = {0};
+	CHECK(abs_download_snapshot(&cleared) && cleared.job_count == 2, "only the completed episode and queued book should remain\n");
+	CHECK(job_state(kept_book) == ABS_DL_QUEUED && job_state(ep) == ABS_DL_DONE && file_bytes(ep_final) == 42,
+		"clear queue changed a book job or published episode\n");
 
 	abs_download_quiesce_storage();
 	printf("ok\n");
 }
 
-// ---------------------------------------------------------------------------
 // 5. No-token persistence + sanitization (§8.2, §8.4)
-// ---------------------------------------------------------------------------
 
 static void test_no_token(void) {
 	printf("no-token persistence... ");

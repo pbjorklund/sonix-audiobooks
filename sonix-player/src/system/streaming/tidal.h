@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 // Tidal.
 //
@@ -110,6 +111,7 @@ typedef struct {
 	int release_year;
 	bool hires;
 	bool streamable; // false = present but not playable on this subscription
+	uint64_t disk_bytes;
 	int bit_depth;
 	int sample_rate; // Hz
 } tidal_track_t;
@@ -125,6 +127,7 @@ typedef struct {
 	bool hires;
 	bool saved_on_account;
 	bool local_folder;
+	uint64_t disk_bytes;
 } tidal_album_t;
 
 int tidal_saved_album_page(tidal_album_t *out, int max, char cursor[512]);

@@ -367,7 +367,11 @@ click 236 200 .8                    # All books
 open_book_detail_and_queue
 wait_for "durable queue DONE" 400 is_state 1 DONE
 wait_for "the acknowledgement commit" 100 ack_committed
-shot "$WORK/queue-done-row.png"
+done_has_size() {
+	shot "$WORK/queue-done-row.png"
+	tesseract "$WORK/queue-done-row.png" stdout --psm 11 2>/dev/null | grep -Eq 'Downloaded.*[0-9] [KMGT]iB'
+}
+wait_for 'completed book size' 16 done_has_size
 wait_for "the per-job follow-up scan" 200 grep -q "audiobooks: scanning" "$WORK/player.log"
 wait_for "the coordinator's resume import" 200 grep -q "imported download resume" "$WORK/player.log"
 DEST=$(find "$QUEUE_ROOT" -maxdepth 1 -type d -name 'abs-*' 2>/dev/null | head -n 1)
@@ -449,6 +453,7 @@ click 250 "$manage_y" 1
 shot "$WORK/queue-book-files.png"
 tesseract "$WORK/queue-book-files.png" stdout --psm 11 2>/dev/null | grep -Eq 'abs-[a-f0-9]' ||
 	fail 'Manage book files did not open the Audiobookshelf directory'
+tesseract "$WORK/queue-book-files.png" stdout --psm 11 2>/dev/null | grep -Eq '[0-9] [KMGT]iB' || fail 'managed book folder has no size'
 
 # ------------- P8: the screen unloaded and logged its counts -----------
 wait_for "the coalescing log line" 60 grep -q "queue screen closed after" "$WORK/player.log"

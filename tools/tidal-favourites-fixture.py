@@ -62,6 +62,8 @@ class Handler(BaseHTTPRequestHandler):
                                 "links": {"self": path, "next": path + "?page[cursor]=album%2Bpage"}})
         elif path in ("/users/1/favorites/tracks", "/albums/21/tracks"):
             items = tracks
+            if path == "/albums/21/tracks" and (work / "bulk-albums").exists():
+                items = [dict(tracks[0], volumeNumber=2), tracks[1]]
             if path == "/albums/21/tracks" and (work / "large-album").exists():
                 items = [dict(tracks[0], id=i + 21, title=f"Fixture Track {i + 21}", trackNumber=i + 1)
                          for i in range(260)]

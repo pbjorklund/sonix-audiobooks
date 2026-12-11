@@ -36,6 +36,17 @@ static sqlite3 *open_db(const char *root, bool write) {
 	return db;
 }
 
+static bool snapshot_schema(sqlite3 *db) {
+	if (sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS album_lists_v1("
+		"scope,list,pos,id,title,artist,cover,year,tracks,hires,account,more,folder,disk_bytes,"
+		"PRIMARY KEY(scope,list,pos))", NULL, NULL, NULL) != SQLITE_OK) return false;
+	sqlite3_stmt *probe = NULL;
+	bool exists = sqlite3_prepare_v2(db, "SELECT disk_bytes FROM album_lists_v1 LIMIT 0", -1, &probe, NULL) == SQLITE_OK;
+	sqlite3_finalize(probe);
+	return exists || sqlite3_exec(db, "ALTER TABLE album_lists_v1 ADD COLUMN disk_bytes INTEGER NOT NULL DEFAULT 0",
+		NULL, NULL, NULL) == SQLITE_OK;
+}
+
 // Position -1 is the header, so an empty result is distinct from a cache miss.
 bool tidalsaved_snapshot_store(const char *root, const char *scope, int list, const tidal_album_t *rows, int count, bool more, const char *cursor) {
 	if (!scope || !*scope || count < 0 || count > 200)
@@ -44,15 +55,12 @@ bool tidalsaved_snapshot_store(const char *root, const char *scope, int list, co
 	if (!db)
 		return false;
 	sqlite3_stmt *s = NULL;
-	bool ok = sqlite3_exec(db,
-						   "BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS album_lists_v1("
-						   "scope,list,pos,id,title,artist,cover,year,tracks,hires,account,more,folder,PRIMARY KEY(scope,list,pos))",
-						   NULL, NULL, NULL) == SQLITE_OK &&
+	bool ok = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK && snapshot_schema(db) &&
 			  sqlite3_prepare_v2(db, "DELETE FROM album_lists_v1 WHERE scope=?1 AND list=?2", -1, &s, NULL) == SQLITE_OK && sqlite3_bind_text(s, 1, scope, -1, SQLITE_STATIC) == SQLITE_OK && sqlite3_bind_int(s, 2, list) == SQLITE_OK && sqlite3_step(s) == SQLITE_DONE;
 	sqlite3_finalize(s);
 	s = NULL;
 	if (ok && rows)
-		ok = sqlite3_prepare_v2(db, "INSERT INTO album_lists_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", -1, &s, NULL) == SQLITE_OK;
+		ok = sqlite3_prepare_v2(db, "INSERT INTO album_lists_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", -1, &s, NULL) == SQLITE_OK;
 	for (int i = -1; ok && rows && i < count; i++) {
 		const tidal_album_t empty = {0}, *a = i < 0 ? &empty : &rows[i];
 		const char *strings[] = {i < 0 && cursor ? cursor : a->id_text, a->title, a->artist, a->cover, a->released};
@@ -62,7 +70,7 @@ bool tidalsaved_snapshot_store(const char *root, const char *scope, int list, co
 			ok = sqlite3_bind_text(s, k + 4, strings[k], -1, SQLITE_TRANSIENT) == SQLITE_OK;
 		for (int k = 0; ok && k < 5; k++)
 			ok = sqlite3_bind_int(s, k + 9, numbers[k]) == SQLITE_OK;
-		ok = ok && sqlite3_step(s) == SQLITE_DONE;
+		ok = ok && sqlite3_bind_int64(s, 14, (sqlite3_int64)a->disk_bytes) == SQLITE_OK && sqlite3_step(s) == SQLITE_DONE;
 		sqlite3_reset(s);
 	}
 	sqlite3_finalize(s);
@@ -80,10 +88,13 @@ int tidalsaved_snapshot_load(const char *root, const char *scope, int list, tida
 		return -1;
 	sqlite3_stmt *s = NULL;
 	int n = -1;
-	if (sqlite3_prepare_v2(db,
-						   "SELECT pos,id,title,artist,cover,year,tracks,hires,account,more,folder FROM album_lists_v1 "
-						   "WHERE scope=? AND list=? ORDER BY pos",
-						   -1, &s, NULL) == SQLITE_OK &&
+	#define COLUMNS "SELECT pos,id,title,artist,cover,year,tracks,hires,account,more,folder,"
+#define FROM_LIST " FROM album_lists_v1 WHERE scope=? AND list=? ORDER BY pos"
+	int prepared = sqlite3_prepare_v2(db, COLUMNS "disk_bytes" FROM_LIST, -1, &s, NULL);
+	if (prepared != SQLITE_OK) prepared = sqlite3_prepare_v2(db, COLUMNS "0" FROM_LIST, -1, &s, NULL);
+#undef FROM_LIST
+#undef COLUMNS
+	if (prepared == SQLITE_OK &&
 		sqlite3_bind_text(s, 1, scope, -1, SQLITE_STATIC) == SQLITE_OK && sqlite3_bind_int(s, 2, list) == SQLITE_OK) {
 		int rc;
 		while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
@@ -110,6 +121,8 @@ int tidalsaved_snapshot_load(const char *root, const char *scope, int list, tida
 			a->hires = sqlite3_column_int(s, 7) != 0;
 			a->saved_on_account = sqlite3_column_int(s, 8) != 0;
 			a->local_folder = sqlite3_column_int(s, 10) != 0;
+			sqlite3_int64 bytes = sqlite3_column_int64(s, 11);
+			if (bytes > 0) a->disk_bytes = (uint64_t)bytes;
 		}
 		if (rc != SQLITE_DONE)
 			n = -1;

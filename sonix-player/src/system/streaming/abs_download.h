@@ -98,6 +98,7 @@ typedef struct {
 	int file_count;
 	long long bytes_done;           // 64-bit current-file diagnostic
 	long long bytes_total;          // 64-bit; -1 unknown
+	long long committed_bytes;      // sum of completed parts
 	char error_stage[ABS_DL_ERROR_STAGE_MAX];
 	char error[ABS_DL_ERROR_MAX];
 	int index_pending;
@@ -383,6 +384,7 @@ bool abs_download_remove(long long job_id, char *error, size_t error_size);
 bool abs_download_retry(long long job_id, char *error, size_t error_size);
 
 // "Clear finished": removes every DONE/FAILED/CANCELLED row (frees capacity).
+bool abs_download_clear_podcast_queue(void);
 bool abs_download_clear_finished(char *error, size_t error_size);
 bool abs_download_clear_finished_kind(const char *kind, char *error, size_t error_size);
 

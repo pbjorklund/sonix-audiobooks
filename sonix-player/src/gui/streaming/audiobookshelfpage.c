@@ -32,6 +32,8 @@
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
+#include "src/system/core/storage_size.h"
+#include "src/gui/shell/folder_sizes.h"
 #include "src/system/device/system.h"
 #include "src/system/library/audiobookdb.h"
 #include "src/system/net/wifi.h"
@@ -62,10 +64,7 @@ static keyboard_t *search_keyboard;
 static char search_query[ABS_NAME_MAX];
 static bool returning_from_search;
 
-// The view chain: libraries -> books (browse or search) -> filter kinds ->
-// one group's values. Back walks the same chain in reverse: a filtered book
-// list returns to its group list, a group list to the filter kinds, the
-// filter kinds to the books they came from, and books to the libraries.
+// Back reverses the library, books and filter navigation chain.
 typedef enum { VIEW_LIBRARIES = 0, VIEW_ITEMS, VIEW_FILTERS, VIEW_GROUPS, VIEW_HOME,
 	VIEW_POD_HOME, VIEW_POD_SHOWS, VIEW_POD_LATEST, VIEW_POD_EPISODES, VIEW_POD_DOWNLOADS, VIEW_POD_LOCAL_SHOW, VIEW_POD_DETAIL } view_t;
 static view_t view;
@@ -74,9 +73,7 @@ static char library_name[ABS_NAME_MAX];
 static char selected_id[ABS_ID_MAX];
 static char selected_title[ABS_NAME_MAX];
 static char selected_local_book[1280];
-// The §8.1 line-693 identity seed: what the download dedupes/queues with and
-// what the row's first remote-progress hint is. Values only — a full book
-// model is never retained for a queued download.
+// Queue identity and initial progress, without retaining a full book model.
 static double selected_progress;
 static bool selected_finished;
 static double selected_duration;
@@ -174,7 +171,7 @@ static http_op_t pod_show_op;
 static char pod_local_path[SONIX_LINKED_PATH_MAX];
 static abs_download_state_t pod_download_state = ABS_DL_STATE_COUNT;
 static lv_obj_t *pod_download_status_label, *pod_download_ring;
-static unsigned pod_list_download_revision;
+static unsigned pod_list_download_revision, pod_sizes_serial;
 static bool pod_list_wifi;
 static char pod_cover_path[ABS_COVER_PATH_MAX];
 static abs_episode_manifest_t pod_identity;
@@ -224,10 +221,7 @@ typedef struct {
 	bool pod_played;
 	abs_detail_local_t local;
 	char local_path[1280];
-	// §9.1 wave 2: the cached authenticated cover file for the accepted
-	// model, empty when the cover could not be fetched (§9.2: the detail
-	// stays text-only; the metadata job is not failed by it). A path only --
-	// the hashed cache name carries no credential by construction (§9.3).
+	// Hashed cover path, or empty for a text-only detail view.
 	char cover_path[1280];
 } job_result_t;
 
@@ -329,9 +323,7 @@ static void validate_profile_cb(void *user) {
 	run_loading(&job);
 }
 
-// The active profile was removed (other profiles may remain): clear remote
-// state and show the unconfigured view, as a fresh store would. Selecting one
-// of the remaining profiles is a deliberate tap from the picker.
+// Clear the removed profile without selecting another one automatically.
 static void active_lost_cb(void *user) {
 	(void)user;
 	clear_browse_state();
@@ -340,9 +332,7 @@ static void active_lost_cb(void *user) {
 
 static void open_profiles_cb(lv_event_t *e) {
 	(void)e;
-	// No busy guard, as with setup: switching profile during an in-flight
-	// download is safe by design (§11.4 -- a switch does not touch queue jobs,
-	// and every request resolves its own credentials).
+	// Profile switches leave the running queue and its credentials alone.
 	switch_screen(audiobookshelfprofiles_screen());
 }
 
@@ -425,9 +415,7 @@ static void queue_watch_observe(void) {
 	if (root && root[0] &&
 		(size_t)snprintf(scan_root, sizeof(scan_root), "%s/%s", root, AUDIOBOOKDB_FOLDER) <
 			sizeof(scan_root)) {
-		// §8.5 line 587: the per-job completion's follow-up scan. Failures
-		// keep every row importable: the coordinator runs again at the next
-		// completed scan, whichever path starts it.
+		// Failed resume imports remain eligible after the next completed scan.
 		audiobookdb_scan_start(scan_root);
 	}
 }
@@ -446,8 +434,7 @@ static void queue_watch_cb(lv_timer_t *timer) {
 	pod_watch_download();
 }
 
-// The "Downloads" row: the queue is card-local durable intent (§8.1), not a
-// remote view — it opens whatever the browse job state is.
+// The queue opens independently of remote browse jobs.
 static void open_downloads_cb(lv_event_t *e) {
 	(void)e;
 	audiobookshelfqueue_open();
@@ -468,11 +455,7 @@ static void draw_libraries(void) {
 	lv_label_set_text(page_title, tr("audiobookshelf"));
 	lv_obj_clean(content);
 
-	// §11.4: the current profile is the page's top row and opens the picker --
-	// which also holds the Add row, so a store with no profiles yet leads there
-	// too (through "Add a server") instead of the retired setup screen. While
-	// no profile is active (0.5.0 store, migration window) the value keeps its
-	// old meaning: the legacy server display.
+	// The profile row opens the picker, including Add a server.
 	char label[ABS_SERVER_MAX];
 	bool have_active = abs_profiles_active(NULL, 0);
 	lv_obj_t *server_value = NULL;
@@ -632,18 +615,13 @@ static void begin_link(void *user) {
 	run_loading(&job);
 }
 
-// ---------------------------------------------------------------------------
 // The §9.2 detail flow. The tapped row's decision tree (the whole-catalog
 // local match and its three outcomes) moved off the LVGL thread into
 // JOB_DETAIL: the page here only copies the identity and opens the detail
 // screen; the worker fetches the expanded model, then scans the catalog on
 // the fresh item, and the immutable generation check hands both over.
-// ---------------------------------------------------------------------------
 
-// Back from the detail redraws the books view the tap left: the retained
-// page IS the last request's generation (§10.2), so the same library, query,
-// sort/filter and page come back without a request, and the scroll offset
-// rides with the redraw.
+// Restore the retained page and scroll offset on Back, without refetching.
 static bool detail_return;
 static int detail_scroll_y;
 
@@ -795,11 +773,9 @@ static void draw_home(void) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // Sort / Filter controls (§10.2): the toolbar becomes Search / Sort / Filter.
 // Authors and Series live inside Filter next to Genres and Tags, preserving
 // their group-list navigation, so the 480-pixel screen keeps three buttons.
-// ---------------------------------------------------------------------------
 
 static void sort_picked(void *user) {
 	abs_browse_sort_t sort = (abs_browse_sort_t)(intptr_t)user;
@@ -1202,6 +1178,7 @@ static void draw_books(void) {
 }
 
 static void clear_podcasts(void) {
+	folder_sizes_cancel(pod_sizes_serial);
 	http_op_cancel(&pod_show_op);
 	free(pod_shows);
 	free(pod_episodes);
@@ -1225,6 +1202,7 @@ static void clear_podcasts(void) {
 }
 
 static void request_podcast_ex(job_kind_t kind, int page, const char *episode, bool refresh) {
+	folder_sizes_cancel(pod_sizes_serial);
 	job_t job = {.kind = kind, .page = page, .podcast_filter = pod_latest_filter, .podcast_order = pod_show_by_date ? (pod_show_desc ? 1 : -1) : (pod_show_desc ? 2 : 0)};
 	job.podcast_download_states = pod_download_states;
 	job.pod_local_only = view == VIEW_POD_DOWNLOADS || view == VIEW_POD_LOCAL_SHOW ||
@@ -1488,6 +1466,26 @@ static bool pod_has_download(const abs_episode_row_t *episode) {
 		episode->show_id, episode->episode_id, NULL, path, sizeof(path));
 }
 
+static void pod_sizes_done(const folder_sizes_t *job) {
+	if (job->serial != pod_sizes_serial || view != VIEW_POD_DOWNLOADS || !pod_episodes ||
+		lv_screen_active() != audiobookshelf_screen || job->count != pod_episode_count) return;
+	for (int i = 0; i < job->count; i++)
+		if (job->rows[i].measured) pod_episodes[i].disk_bytes = job->rows[i].bytes;
+	if (pod_list) abs_list_refresh(pod_list);
+}
+
+static void pod_measure_shows(void) {
+	folder_sizes_t *job = folder_sizes_create(pod_episode_count, pod_sizes_done);
+	if (!job) return;
+	for (int i = 0; i < pod_episode_count; i++) {
+		char relative[ABS_DL_DEST_MAX], *path = job->rows[i].path;
+		if (abs_episode_destination(pod_list_server, pod_list_owner, pod_episodes[i].show_id, "size", relative, sizeof(relative)) &&
+			abs_episode_card_dir(relative, path, sizeof(job->rows[i].path))) *strrchr(path, '/') = '\0';
+		else path[0] = '\0';
+	}
+	pod_sizes_serial = folder_sizes_submit(job);
+}
+
 static void pod_row_bind(void *user, int index, char *title, size_t title_size,
 	char *subtitle, size_t subtitle_size) {
 	(void)user;
@@ -1504,6 +1502,7 @@ static void pod_row_bind(void *user, int index, char *title, size_t title_size,
 	if (!ep) return;
 	if (view == VIEW_POD_DOWNLOADS) {
 		snprintf(title, title_size, "%s", ep->title[0] ? ep->title : tr("podcast_unknown_show"));
+		if (ep->disk_bytes) storage_size_format(ep->disk_bytes, subtitle, subtitle_size);
 		return;
 	}
 	snprintf(title, title_size, "%s", ep->title[0] ? ep->title : ep->episode_id);
@@ -1523,7 +1522,9 @@ static void pod_row_bind(void *user, int index, char *title, size_t title_size,
 	const char *progress = ep->finished ? tr(show_episode ? "audiobook_finished" : "podcast_filter_heard")
 		: ep->in_progress ? tr(show_episode ? "abs_podcast_started" : "podcast_continue_listening") : "";
 	const char *local = pod_has_download(ep) ? tr("abs_queue_done") : "";
-	snprintf(subtitle, subtitle_size, "%s%s%s%s%s%s%s", local,
+	char size[24] = "";
+	if (ep->disk_bytes && view == VIEW_POD_LOCAL_SHOW) storage_size_format(ep->disk_bytes, size, sizeof(size));
+	snprintf(subtitle, subtitle_size, "%s%s%s%s%s%s%s%s%s", size, size[0] ? " · " : "", local,
 		local[0] && (date[0] || time[0] || progress[0]) ? "  " : "", date,
 		date[0] && time[0] ? "  " : "", time, (date[0] || time[0]) && progress[0] ? "  " : "", progress);
 }
@@ -1757,8 +1758,7 @@ static void pod_watch_download(void) {
 				abs_list_refresh(pod_list);
 			}
 		}
-		// Artwork can arrive between queue changes. Take it without rebinding
-		// rows or reopening their on-card manifests.
+		// Update artwork without rebinding rows or reopening manifests.
 		for (int i = 0; i < ABS_LIST_ROW_POOL; i++) pod_art_take(i);
 		return;
 	}
@@ -2053,9 +2053,7 @@ static bool back_guard(void) {
 		}
 		return true;
 	}
-	// §8.1 line 468: back/navigation is always allowed — there is no download
-	// back guard. The §8.1 busy-bit guards taps (an in-flight browse must not
-	// build a second session on top of a half-drawn page), never navigation.
+	// Busy blocks row actions, not Back.
 	if (view == VIEW_GROUPS) { draw_filters(); return true; }
 	if (view == VIEW_FILTERS) {
 		if (browse_query.filter != ABS_FILTER_NONE) all_books_cb(NULL);
@@ -2224,6 +2222,7 @@ static void job_done_async(void *user) {
 		if (lv_screen_active() == audiobookshelf_screen && view >= VIEW_POD_HOME) {
 			int scroll = lv_obj_get_scroll_y(content);
 			draw_podcasts();
+			if (done.ok && done.kind == JOB_POD_DOWNLOADS) pod_measure_shows();
 			if (done.background || done.podcast_refresh) lv_obj_scroll_to_y(content, scroll, LV_ANIM_OFF);
 		}
 		return;
@@ -2839,8 +2838,6 @@ void audiobookshelfpage_init(gui_config_t *cfg) {
 	queue_watch_timer = lv_timer_create(queue_watch_cb, 500, NULL);
 }
 
-// ---------------------------------------------------------------------------
 // Search screen flow (§10.1): the field starts with the running search so it
 // can be refined; an empty submission returns to ordinary items, with the
 // page reset that a search change carries (§10.2).
-// ---------------------------------------------------------------------------

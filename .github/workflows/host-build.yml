@@ -77,6 +77,7 @@ jobs:
           SONIX_PODCAST_SMOKE_ROW_DOWNLOAD=1 SONIX_PODCAST_SMOKE_ART=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_ROW_DOWNLOAD=1 SONIX_PODCAST_SMOKE_NO_DATE=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_DETAIL_QUEUE=1 tools/audiobookshelf-podcast-smoke.sh
+          SONIX_PODCAST_SMOKE_DETAIL_QUEUE=clear tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_SHOWS=1 SONIX_PODCAST_SMOKE_ART=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_LABELS=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_SLEEP=1 tools/audiobookshelf-podcast-smoke.sh
@@ -94,6 +95,9 @@ jobs:
             -I sonix-player -I sonix-player/lvgl/include tools/sd-space-test.c \
             sonix-player/src/system/device/sysinfo.c -Wl,--gc-sections -o /tmp/sonix-sd-space-test
           /tmp/sonix-sd-space-test
+          gcc -Wall -Wextra -D_FILE_OFFSET_BITS=64 -I sonix-player tools/storage-size-test.c \
+            sonix-player/src/system/core/storage_size.c -o /tmp/sonix-storage-size-test
+          /tmp/sonix-storage-size-test
       - name: Check shared streaming artwork loader
         working-directory: ${{ github.workspace }}
         run: |
@@ -106,6 +110,7 @@ jobs:
         run: |
           tools/tidal-downloads-ui-smoke.sh
           tools/tidal-downloads-ui-smoke.sh empty
+          tools/tidal-downloads-ui-smoke.sh remove-albums
           tools/tidal-downloads-ui-smoke.sh favourites
           tools/tidal-downloads-ui-smoke.sh saved
           tools/tidal-downloads-ui-smoke.sh local

@@ -115,7 +115,6 @@ if [[ ${1:-} == home ]]; then
     shot local-audiobooks
     assert_label local-audiobooks Scan
     click 43 88
-    # The existing tools below the fold remain reachable.
     xdotool mousemove --window "$WINDOW" 240 630 mousedown 1
     for y in 580 520 460 400 340 280; do
         xdotool mousemove --window "$WINDOW" 240 "$y"
@@ -145,6 +144,7 @@ open_tidal_home() {
     return 1
 }
 open_tidal_home
+if [[ ${1:-} == remove-albums ]]; then source "$ROOT/tools/tidal-remove-albums-smoke.inc"; exit 0; fi
 if [[ ${1:-} == queue-all ]]; then
     touch "$WORK/queue-all" "$WORK/release-22" "$WORK/release-31" "$WORK/release-32" "$WORK/release-33"
     kept="$CARD/Music/Tidal/Fixture Artist/Fixture Album [21]"
@@ -277,8 +277,7 @@ if [[ ${1:-} == lyrics* ]]; then
         click 180 320
     fi
     if [[ $1 == lyrics-stream ]]; then
-        # Pull the lyrics pane in by swiping left across the sleeve.
-        xdotool mousemove --window "$WINDOW" 365 300 mousedown 1
+            xdotool mousemove --window "$WINDOW" 365 300 mousedown 1
         for x in 330 290 250 210 170 130 90; do
             xdotool mousemove --window "$WINDOW" "$x" 300
             sleep .08
@@ -294,10 +293,8 @@ if [[ ${1:-} == lyrics* ]]; then
     fi
     shot lyrics-opening
     assert_label lyrics-opening 'Opening verse'
-    # Tap a timed line to seek, then check it moved to the centre.
     click 235 429
     shot lyrics-seek
-    # The active line advances to the centre of the pane after a forward seek.
     for pair in 'lyrics-opening Opening' 'lyrics-seek Closing'; do
         read -r file word <<<"$pair"
         tesseract "$WORK/$file.png" stdout tsv 2>/dev/null | awk -F '\t' -v word="$word" \
@@ -473,9 +470,10 @@ if [[ ${1:-} == local ]]; then
     touch "$WORK/bulk-albums"
     folder="$CARD/Music/Tidal/Fixture Artist/Fixture Album [21]"
     second="$CARD/Music/Tidal/Fixture Artist/Second Album [31]"
-    mkdir -p "$folder" "$second"
-    cp "$WORK/fixture.flac" "$folder/01 - Fixture Artist - Fixture Track 21.flac"
-    cp "$WORK/fixture.flac" "$second/01 - Fixture Artist - Fixture Track 31.flac"
+    mkdir -p "$folder/CD2" "$second"
+    cp "$WORK/fixture.flac" "$folder/CD2/01 - Fixture Artist - Fixture Track 21.flac"
+    ffmpeg -nostdin -v error -i "$WORK/fixture.flac" -metadata album='Second Album' -metadata artist='Fixture Artist' -metadata track=1 -metadata disc=1 -metadata title='Fixture Track 31' "$second/renamed.flac" && renamed_hash=$(sha256sum "$second/renamed.flac")
+    printf '!Fixture Artist/Second Album [31]/missing.flac\n' >"$CARD/.local/tidal-cache/31.keep"
     click 180 524
     shot local-found
     assert_label local-found 'Folder found on SD'
@@ -492,11 +490,11 @@ if [[ ${1:-} == local ]]; then
     assert_label local-menu 'Auto-link albums'
     click 295 163
     for ((i=0; i<60; i++)); do [[ ! -e $CARD/.local/tidal-cache/21.keep ]] || break; sleep .1; done
-    grep -F '!Fixture Artist/Fixture Album [21]/' "$CARD/.local/tidal-cache/21.keep" >/dev/null
+    grep -Fx '!Fixture Artist/Fixture Album [21]/CD2/01 - Fixture Artist - Fixture Track 21.flac' "$CARD/.local/tidal-cache/21.keep" >/dev/null
     [[ ! -e $CARD/.local/tidal-cache/22.keep && ! -e $CARD/.local/tidal-cache/41.keep ]]
-    grep -F '!Fixture Artist/Second Album [31]/' "$CARD/.local/tidal-cache/31.keep" >/dev/null
-    cmp "$WORK/fixture.flac" "$folder/01 - Fixture Artist - Fixture Track 21.flac"
-    cmp "$WORK/fixture.flac" "$second/01 - Fixture Artist - Fixture Track 31.flac"
+    grep -Fx '!Fixture Artist/Second Album [31]/renamed.flac' "$CARD/.local/tidal-cache/31.keep" >/dev/null
+    cmp "$WORK/fixture.flac" "$folder/CD2/01 - Fixture Artist - Fixture Track 21.flac"
+    [[ $(sha256sum "$second/renamed.flac") == "$renamed_hash" ]]
     if grep -Eq 'GET /(audio/|tracks/.*/playbackinfopostpaywall|albums/(21|31)\?|albums/41)' "$WORK/mock.log"; then exit 1; fi
     sleep 3
     shot grouped-local
@@ -704,6 +702,7 @@ if [[ ${1:-} == empty ]]; then
 fi
 assert_label albums 'Album 21'
 assert_label albums 'Album 22'
+assert_label albums KiB
 ffmpeg -v error -i "$WORK/albums.png" -pix_fmt rgb24 -f rawvideo - | python3 -c '
 import sys
 p = sys.stdin.buffer.read()
@@ -738,6 +737,7 @@ shot album-tracks
 covers_after=$(grep -c 'cover: decoded jpeg\|cover: decoded progressive jpeg' "$WORK/player.log" || true)
 [[ $covers_after == "$covers_before" ]] || { printf 'Expected the album tracks to reuse the cached thumbnail.\n' >&2; exit 1; }
 assert_label album-tracks 'Track 21'
+assert_label album-tracks KiB
 ffmpeg -v error -i "$WORK/album-tracks.png" -pix_fmt rgb24 -f rawvideo - | python3 -c '
 import sys
 p = sys.stdin.buffer.read()

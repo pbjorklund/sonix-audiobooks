@@ -10,17 +10,22 @@
 #include <sys/stat.h>
 
 static int scans;
-unsigned tidalcache_kept_revision(void) { return 1; }
-int tidalcache_kept_groups(tidal_album_t *out, int max, int off, bool artists, const char *artist) {
+static unsigned revision = 1;
+static bool yield_now(void) { return true; }
+unsigned tidalcache_kept_revision(void) { return revision; }
+int tidalcache_kept_groups(tidal_album_t *out, int max, int off, bool artists, const char *artist, bool (*should_yield)(void)) {
+	if (should_yield && should_yield()) return -1;
 	assert(max == 40 && !off && !artists && !artist);
-	*out = (tidal_album_t){.id_text = "album", .title = "Fixture album", .track_count = ++scans};
+	*out = (tidal_album_t){.id_text = "album", .title = "Fixture album", .track_count = ++scans, .disk_bytes = 4096};
 	return 1;
 }
 
 static void retained_groups(const char *root, const char *other) {
 	tidal_album_t rows[40];
-	assert(tidal_kept_albums_first(root, rows, 40) == 1 && scans == 1);
-	assert(tidal_kept_albums_first(root, rows, 40) == 1 && scans == 1);
+	bool refresh;
+	assert(tidal_kept_albums_snapshot(root, rows, 40, &refresh) == 0 && refresh && scans == 0);
+	assert(tidal_kept_albums_scan(root, rows, 40, NULL) == 1 && scans == 1);
+	assert(tidal_kept_albums_snapshot(root, rows, 40, &refresh) == 1 && !refresh && scans == 1);
 	assert(rows[0].track_count == 1 && !strcmp(rows[0].title, "Fixture album"));
 	// exFAT can assign different inode numbers to the same directory after a remount.
 	char cache[512], previous[512];
@@ -31,12 +36,26 @@ static void retained_groups(const char *root, const char *other) {
 	struct timespec times[] = {old.st_atim, old.st_mtim};
 	assert(utimensat(AT_FDCWD, cache, times, 0) == 0 && stat(cache, &replacement) == 0);
 	assert(old.st_ino != replacement.st_ino);
-	assert(tidal_kept_albums_first(root, rows, 40) == 1 && scans == 1);
-	assert(tidal_kept_albums_first(other, rows, 40) == 1 && scans == 2);
+	assert(tidal_kept_albums_snapshot(root, rows, 40, &refresh) == 1 && !refresh && scans == 1);
+	assert(tidal_kept_albums_snapshot(other, rows, 40, &refresh) == 0 && refresh && scans == 1);
 	char path[512];
-	assert(snprintf(path, sizeof(path), "%s/" TIDALCACHE_DIR "/mutation", root) < (int)sizeof(path));
-	assert(mkdir(path, 0700) == 0);
-	assert(tidal_kept_albums_first(root, rows, 40) == 1 && scans == 3 && rows[0].track_count == 3);
+	assert(snprintf(path, sizeof(path), "%s/" TIDALCACHE_DIR "/1.flac", root) < (int)sizeof(path));
+	FILE *file = fopen(path, "w");
+	assert(file && fclose(file) == 0);
+	assert(tidal_kept_albums_snapshot(root, rows, 40, &refresh) == 1 && !refresh && scans == 1);
+	assert(snprintf(path, sizeof(path), "%s/" TIDALCACHE_DIR "/1.keep", root) < (int)sizeof(path));
+	file = fopen(path, "w");
+	assert(file && fclose(file) == 0);
+	assert(tidal_kept_albums_snapshot(root, rows, 40, &refresh) == 1 && refresh && scans == 1);
+	assert(tidal_kept_albums_scan(root, rows, 40, NULL) == 1 && scans == 2 && rows[0].track_count == 2);
+	assert(tidal_kept_albums_snapshot(root, rows, 40, &refresh) == 1 && !refresh && scans == 2);
+	file = fopen(path, "w");
+	assert(file && fputs("Fixture.mp3\n", file) >= 0 && fclose(file) == 0);
+	assert(tidal_kept_albums_snapshot(root, rows, 40, &refresh) == 1 && refresh && scans == 2);
+	assert(tidal_kept_albums_scan(root, rows, 40, NULL) == 1 && scans == 3);
+	revision++;
+	assert(tidal_kept_albums_scan(root, rows, 40, yield_now) == -1 && scans == 3);
+	assert(tidal_kept_albums_snapshot(root, rows, 40, &refresh) == 1 && refresh && scans == 3 && rows[0].track_count == 3);
 }
 
 static void catalogue_snapshots(void) {

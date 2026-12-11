@@ -59,7 +59,7 @@ if [[ ${SONIX_PODCAST_SMOKE_NEXT:-0} == 1 || ${SONIX_PODCAST_SMOKE_SHOW_REFRESH:
 if [[ ${SONIX_PODCAST_SMOKE_NEXT:-0} == large ]]; then touch "$WORK/media/large-podcast-show"; fi
 if [[ ${SONIX_PODCAST_SMOKE_SHOW_FILTERS:-0} == 1 ]]; then touch "$WORK/media/show-progress-fixture"; fi
 if [[ ${SONIX_PODCAST_SMOKE_NO_DATE:-0} == 1 ]]; then touch "$WORK/media/podcast-no-date"; fi
-if [[ ${SONIX_PODCAST_SMOKE_DETAIL_QUEUE:-0} == 1 ]]; then touch "$WORK/media/hold-podcast-download"; fi
+if [[ ${SONIX_PODCAST_SMOKE_DETAIL_QUEUE:-0} != 0 ]]; then touch "$WORK/media/hold-podcast-download"; fi
 if [[ ${SONIX_PODCAST_SMOKE_ART:-0} == 1 ]]; then
     ffmpeg -nostdin -loglevel error -f lavfi -i 'color=c=0xff00cc:s=192x192' -frames:v 1 -threads 1 "$WORK/media/podcast-cover.jpg"
 fi
@@ -318,7 +318,7 @@ if [[ ${SONIX_PODCAST_SMOKE_ROW_DOWNLOAD:-0} == 1 ]]; then
     printf 'Podcast row action queued a download without starting playback; tapping the row opened details.\n'
     exit 0
 fi
-if [[ ${SONIX_PODCAST_SMOKE_DETAIL_QUEUE:-0} == 1 ]]; then
+if [[ ${SONIX_PODCAST_SMOKE_DETAIL_QUEUE:-0} != 0 ]]; then
     click 426 434 .5
     held_file=$(python3 -c 'import hashlib; print(int(hashlib.sha256(b"pod-41:2").hexdigest()[:12], 16))')
     wait_for 'first transfer held open' request "GET /api/items/pod-41/file/$held_file/download "
@@ -328,6 +328,7 @@ if [[ ${SONIX_PODCAST_SMOKE_DETAIL_QUEUE:-0} == 1 ]]; then
     grep_label detail-queued Queued || fail 'detail did not show Queued behind another transfer'
     click 43 88 .8
     shot latest-queued-and-active
+    if [[ ${SONIX_PODCAST_SMOKE_DETAIL_QUEUE} == clear ]]; then source "$ROOT/tools/audiobookshelf-podcast-clear-check.sh"; exit 0; fi
     click 250 282 .8
     touch "$WORK/media/hold-download-at-131072" "$WORK/media/hold-download-at-393216"
     rm "$WORK/media/hold-podcast-download"
@@ -597,7 +598,6 @@ cp "$MEDIA" "$CARD/Podcast/Native Podcast/Native Episode.$FORMAT"
 if [[ ${SONIX_PODCAST_SMOKE_SPEED:-0} == 1 ]]; then
     printf 'feed_id=12\nepisode_id=34\n' >"$CARD/Podcast/Native Podcast/Native Episode.$FORMAT.tags"
 fi
-# Reopen the same card with the server unreachable. Remember Track is off.
 start_player offline
 click 356 160
 click 124 704 1.2
@@ -605,9 +605,9 @@ click 250 418 1.2
 shot offline-downloads
 click 250 282 1.2
 shot offline-show
+for screenshot in offline-downloads offline-show; do tesseract "$WORK/$screenshot.png" stdout --psm 11 2>/dev/null | grep -Eq '[0-9] [KMGT]iB' || fail "no on-card size in $screenshot"; done
 if [[ ${SONIX_PODCAST_SMOKE_SYNC:-0} == 1 ]]; then
-    # Isolate the three pills so OCR doesn't confuse their checkmarks with text.
-    for pill in 'Unplayed:108:78' 'Started:236:63' 'Finished:348:69'; do
+        for pill in 'Unplayed:108:78' 'Started:236:63' 'Finished:348:69'; do
         IFS=: read -r label x width <<< "$pill"
         ffmpeg -v error -i "$WORK/offline-show.png" -vf "crop=$width:32:$x:206,scale=iw*4:ih*4" \
             -frames:v 1 -f image2pipe -vcodec png - | tesseract stdin stdout --psm 7 2>/dev/null |

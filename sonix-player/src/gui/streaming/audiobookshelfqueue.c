@@ -1,4 +1,6 @@
 #include "audiobookshelfqueue.h"
+#include "src/gui/shell/confirm.h"
+#include "src/system/core/storage_size.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -210,10 +212,21 @@ static void queue_action_cb(void *user) {
 	if (!ok) toast_error(error[0] ? error : tr("audiobookshelf_request_failed"));
 }
 
+static void clear_podcast_queue(void *user) {
+	(void)user;
+	if (podcasts_only && lv_screen_active() == queue_screen && !abs_download_clear_podcast_queue())
+		toast_error(tr("audiobookshelf_request_failed"));
+	poll_once();
+}
+
 static void clear_finished_cb(lv_event_t *e) {
 	(void)e;
+	if (podcasts_only) {
+		confirm_show("abs_podcast_clear_queue", "abs_podcast_clear_queue_note", "ok", clear_podcast_queue, NULL);
+		return;
+	}
 	char error[ABS_DL_ERROR_MAX];
-	if (!podcasts_only && !abs_download_clear_finished_kind(ABS_DL_KIND_BOOK, error, sizeof(error)))
+	if (!abs_download_clear_finished_kind(ABS_DL_KIND_BOOK, error, sizeof(error)))
 		toast_error(error[0] ? error : tr("audiobookshelf_request_failed"));
 }
 
@@ -248,7 +261,11 @@ static void queue_row_bind(void *user, int index, char *title, size_t title_size
 			 job->title[0] ? job->title : tr("audiobookshelf_queue_untitled"));
 	const char *state = tr(state_keys[job->state]);
 
-	if (job->state == ABS_DL_DOWNLOADING) {
+	if (job->state == ABS_DL_DONE && job->committed_bytes > 0) {
+		char size[24];
+		storage_size_format((uint64_t)job->committed_bytes, size, sizeof(size));
+		snprintf(subtitle, subtitle_size, "%s · %s", state, size);
+	} else if (job->state == ABS_DL_DOWNLOADING) {
 		int percent = queue_download_percent(user, index);
 		char file_of[64];
 		if (job->file_count > 0) {
@@ -315,7 +332,8 @@ static void poll_once(void) {
 	repaint_count++;
 
 	lv_obj_set_hidden(storage_note, !snap->storage_paused);
-	lv_obj_set_hidden(clear_row, podcasts_only || !queue_has_terminal());
+	lv_label_set_text(settingsrow_name_label(clear_row), tr(podcasts_only ? "abs_podcast_clear_queue" : "audiobookshelf_queue_clear_finished"));
+	lv_obj_set_hidden(clear_row, podcasts_only ? visible == 0 : !queue_has_terminal());
 
 	// Note first, count second: the pooled renderer skips a rebind while the
 	// note is up, so the ordering decides which view the rebind lands on.

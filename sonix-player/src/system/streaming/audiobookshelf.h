@@ -130,10 +130,10 @@ typedef struct {
 	char show_id[ABS_ID_MAX];
 	char episode_id[ABS_ID_MAX];
 	char title[ABS_NAME_MAX];
-	long long published_ms;
-	long long added_ms;
+	long long published_ms, added_ms;
 	double duration;
 	bool downloaded, finished, in_progress;
+	uint64_t disk_bytes;
 } abs_episode_row_t;
 // Returns whether a verified server progress snapshot was applied. Local badges may still be set on false.
 bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *owner,

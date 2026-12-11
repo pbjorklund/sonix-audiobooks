@@ -12,6 +12,7 @@
 #include "src/system/net/http.h"
 #include "src/system/decode/decode.h"
 #include "src/system/library/lrclib.h"
+#include "src/system/library/metadata.h"
 
 #include <assert.h>
 #include <dirent.h>
@@ -23,12 +24,11 @@
 #include <time.h>
 #include <unistd.h>
 
+void metadata_read(const char *path, song_metadata_t *out) { (void)path; *out = (song_metadata_t){0}; }
 static char root[512];
 static int files_created;
 
-// The scripted outcome of the next fetch: negative counts down failures.
 static int fail_next;
-// Ids that were fetched, in order.
 enum { LARGE_QUEUE = 260 };
 static long fetched[LARGE_QUEUE];
 static int fetched_count;
@@ -40,6 +40,8 @@ static bool bad_cover;
 static int cover_fetches;
 static _Thread_local bool count_tag_reads;
 static _Thread_local int tag_reads;
+static unsigned scan_checks;
+static bool yield_during_scan(void) { return ++scan_checks == 3; }
 
 FILE *__real_fopen(const char *path, const char *mode);
 FILE *__wrap_fopen(const char *path, const char *mode) {
@@ -203,7 +205,6 @@ int main(int argc, char **argv) {
 	tidalcache_set_root(root);
 	tidalkeep_set_executor(fake_fetch);
 
-	// --- the queue: three tracks, serial, kept ------------------------------
 	tidalkeep_state_t state;
 	pthread_mutex_lock(&fetch_lock);
 	hold_fetch = true;
@@ -231,7 +232,6 @@ int main(int argc, char **argv) {
 	assert(on_card(".flac", 101) && on_card(".flac.tags", 101) && file_exists(".keep", 101));
 	assert(!file_exists(".flac", 101));
 
-	// --- dedupe: done and queued ids do not re-enter -------------------------
 	fetched_count = 0;
 	tidal_track_t kept = track(102, 2);
 	assert(tidalkeep_enqueue(&kept) == TIDALKEEP_SKIPPED);
@@ -243,7 +243,6 @@ int main(int argc, char **argv) {
 	assert(state.done == 5);
 	assert(fetched_count == 2); // exactly two fetches: 104 and 105
 
-	// --- a failed fetch is retried, then kept --------------------------------
 	fail_next = 2;
 	fetched_count = 0;
 	enqueue_track(106, 6);
@@ -260,7 +259,6 @@ int main(int argc, char **argv) {
 	assert(state.failed == 1 && !tidalcache_is_kept(107));
 	fail_next = 0;
 
-	// --- retry_failed puts it back and it succeeds this time -----------------
 	tidalkeep_retry_failed();
 	drain(&state);
 	assert(state.failed == 0 && state.done == 7);
@@ -295,7 +293,6 @@ int main(int argc, char **argv) {
 	write_tags(103, "Second", 1, "al-10");
 	write_tags(102, "Other album", 1, "al-9");
 	write_tags(107, "107", 0, "");
-	// Empty album ID first, then al-10 in track order, then al-9.
 	tidal_track_t page[2];
 	int n = tidalcache_kept_list(page, 2, 0);
 	assert(n == 2);
@@ -330,12 +327,11 @@ int main(int argc, char **argv) {
 	tidalcache_kept_album_counts(albums, counts, 3);
 	assert(counts[0] == 2 && counts[1] == 2 && counts[2] == 0);
 	assert(tidalcache_kept_list(page, 2, 3) == 2 && page[0].id == 102 && page[1].id == 109);
-	assert(page[1].disc_number == 2 && strcmp(page[1].album_artist, "Album Artist") == 0);
+	assert(page[1].disc_number == 2 && strcmp(page[1].album_artist, "Album Artist") == 0 && page[1].disk_bytes > 0);
 	char saved_path[512];
 	assert(tidalcache_find(109, saved_path, sizeof(saved_path)));
 	assert(strstr(saved_path, "/Music/Tidal/Album Artist/Album 10 [al-9] [2024]/02-02 - Artist - A_B_ pièce_.m4a"));
 	assert(tidalcache_track_id(saved_path) == 109 && !tidalcache_owns(saved_path));
-	// Hiding the sidecar distinguishes a RAM hit from an identical disk rescan.
 	char tags[544], hidden_tags[552];
 	snprintf(tags,sizeof(tags),"%s.tags",saved_path); snprintf(hidden_tags,sizeof(hidden_tags),"%s.hidden",tags);
 	assert(rename(tags,hidden_tags)==0);
@@ -343,7 +339,6 @@ int main(int argc, char **argv) {
 	tidalcache_reset_album_counts(); assert(!tidalcache_album_counts(albums,counts,3,false));
 	assert(tidalcache_album_counts(albums,counts,3,true) && counts[1]==1);
 	assert(rename(hidden_tags,tags)==0); tidalcache_reset_album_counts(); assert(tidalcache_album_counts(albums,counts,3,true) && counts[1]==2);
-	// Same name from a distinct track must not overwrite the first download.
 	aac.id = 114;
 	make_file(114, "m4a");
 	assert(keep_fixture(&aac));
@@ -353,7 +348,7 @@ int main(int argc, char **argv) {
 	tidalcache_kept_album_counts(albums, counts, 3);
 	assert(counts[0] == 2 && counts[1] == 1 && counts[2] == 0);
 
-	// --- remove_track: file, tags, cover, marker -------------------------------
+	// Removing one track clears its audio and sidecars.
 	assert(tidalcache_find(103, path108, sizeof(path108)));
 	char *dot = strrchr(path108, '.');
 	assert(dot);
@@ -384,7 +379,6 @@ int main(int argc, char **argv) {
 	assert(on_card(".mp3", 113) && !file_exists(".mp3", 113));
 	assert(tidalcache_is_kept(113));
 
-	// --- enqueue refuses what is already kept on the card -----------------------
 	files_created = 0;
 	fetched_count = 0;
 	kept = track(101, 2);
@@ -452,7 +446,7 @@ int main(int argc, char **argv) {
 	assert(tidalcache_find(playlist.id, before, sizeof(before)) && strstr(before, "/.playlist-tracks/130/"));
 	tidal_track_t listed;
 	assert(tidalcache_kept_track(playlist.id, &listed) && !strcmp(listed.album, playlist.album));
-	assert(tidalcache_kept_filtered(&listed, 1, 0, playlist.album_id, NULL) == 0);
+	assert(tidalcache_kept_filtered(&listed, 1, 0, playlist.album_id, NULL) == 0 && tidalcache_remove_album(playlist.album_id, playlist.artist, NULL) && tidalcache_is_kept(playlist.id));
 	tidalcache_kept_album_counts(album_ids, counts, 1);
 	assert(counts[0] == 0);
 	fetched_count = 0;
@@ -546,7 +540,6 @@ static void test_reuse(void) {
 	assert(tidalcache_has_album_folder(&hint));
 	assert(tidalcache_link_album_tracks(&hint, &t, 1) == 0 && !tidalcache_reuse(&t));
 	assert(rename(unlabelled, album) == 0);
-	// Exercise both callers against an actual typo, not just the Live suffix.
 	char typo[700], near[700];
 	snprintf(typo, sizeof(typo), "%s/01 - Example - Midnight Reflctions.flac", album);
 	snprintf(near, sizeof(near), "%s/01 - Example - Midnigt Reflection.flac", album);
@@ -583,8 +576,9 @@ static void test_reuse(void) {
 	assert(tag_reads == 1);
 	count_tag_reads = false;
 	tidal_album_t groups[2];
-	assert(tidalcache_kept_groups(groups, 2, 0, false, "Example") == 1);
-	assert(strcmp(groups[0].title, "New Name") == 0 && groups[0].track_count == 1);
+	assert(tidalcache_kept_groups(groups, 2, 0, false, "Example", yield_during_scan) == -1 && scan_checks == 3);
+	assert(tidalcache_kept_groups(groups, 2, 0, false, "Example", NULL) == 1);
+	assert(strcmp(groups[0].title, "New Name") == 0 && groups[0].track_count == 1 && groups[0].disk_bytes == strlen("audio fixture"));
 	assert(tidalcache_kept_filtered(&kept, 1, 0, "12345", "Example") == 1 && kept.id == t.id);
 	strcpy(t.cover, "https://example.invalid/cover");
 	extras_fixture = true;
@@ -592,7 +586,7 @@ static void test_reuse(void) {
 	char cover[700];
 	snprintf(cover, sizeof(cover), "%s/cover.jpg", album);
 	assert(access(cover, F_OK) == 0 && saved_lyrics == 1);
-	assert(tidalcache_kept_groups(groups, 2, 0, false, "Example") == 1);
+	assert(tidalcache_kept_groups(groups, 2, 0, false, "Example", NULL) == 1);
 	assert(strcmp(groups[0].cover, cover) == 0);
 	assert(tidalcache_kept_track(t.id, &kept) && !strcmp(kept.cover, cover));
 	assert(tidalcache_kept_filtered(&kept, 1, 0, "12345", "Example") == 1 && !strcmp(kept.cover, cover));
@@ -618,7 +612,8 @@ static void test_reuse(void) {
 	assert(f && fgetc(f) == 0xff && fclose(f) == 0);
 	assert(access(owned, R_OK) == 0 && saved_lyrics == 1);
 	extras_fixture = false;
-	assert(tidalcache_remove_track(t.id) && access(audio, F_OK) == 0);
+	assert(!tidalcache_remove_album("12345", "Example", audio) && tidalcache_is_kept(t.id));
+	assert(tidalcache_remove_track(t.id) && access(audio, F_OK) == 0 && access(owned, F_OK) == 0);
 	strcpy(t.album, "Old Name");
 	strcpy(t.album_id, "54321");
 	assert(!tidalcache_reuse(&t)); // conflicting edition even though the title matches
@@ -629,7 +624,12 @@ static void test_reuse(void) {
 	assert(f && fputs("audio fixture", f) >= 0 && fclose(f) == 0);
 	assert(tidalcache_reuse(&t)); // artist + title fallback, no conflicting ID
 	assert(tidalcache_find(t.id, found, sizeof(found)) && strcmp(found, audio) == 0);
-	assert(tidalcache_remove_track(t.id) && access(audio, F_OK) == 0);
+	assert(rename(audio, typo) == 0 && symlink(owned, audio) == 0);
+	assert(!tidalcache_remove_album("54321", "Example", NULL));
+	assert(tidalcache_is_kept(t.id) && access(owned, F_OK) == 0);
+	assert(unlink(audio) == 0 && rename(typo, audio) == 0);
+	assert(tidalcache_remove_album("54321", "Example", NULL));
+	assert(!tidalcache_is_kept(t.id) && access(audio, F_OK) == -1);
 }
 
 lrclib_result_t lrclib_search(const char *title, const char *artist, const char *album, int secs, lrclib_record_t **records, int *count) {

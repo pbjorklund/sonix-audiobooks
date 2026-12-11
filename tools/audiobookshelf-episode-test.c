@@ -94,7 +94,7 @@ static void download_groups(sqlite3 *db, const char *work) {
 	assert(abs_episode_download_list(id.server, id.owner, NULL, ABS_EP_ALL, 0, rows, 2, &more) == 2 && !more);
 	assert(!strcmp(rows[0].title, "Show A") && !strcmp(rows[1].title, "Show B"));
 	assert(abs_episode_download_list(id.server, id.owner, "show-a", ABS_EP_ALL, 0, rows, 2, &more) == 2);
-	assert(rows[0].published_ms == id.published_ms && rows[0].downloaded);
+	assert(rows[0].published_ms == id.published_ms && rows[0].downloaded && rows[0].disk_bytes == (uint64_t)id.bytes);
 	assert(abs_episode_download_list(id.server, id.owner, "show-a", ABS_EP_UNPLAYED, 0, rows, 1, &more) == 1 && !more);
 	assert(!strcmp(rows[0].episode_id, "unfinished"));
 	assert(abs_episode_download_list(id.server, id.owner, "show-a", ABS_EP_FINISHED, 0, rows, 1, &more) == 1 && !more);

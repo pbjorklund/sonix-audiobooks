@@ -41,23 +41,13 @@
 #include "src/system/streaming/streamturn.h"
 #include "src/system/streaming/tidalsync.h"
 #include "src/system/core/utils.h"
+#include "src/system/core/storage_size.h"
 #include "src/system/net/wifi.h"
 #include "src/system/net/wifitransfer.h"
 
-// ---------------------------------------------------------------------------
-// Tidal, front end.
-//
-// Shaped like the Qobuz page. Everything that talks to the network blocks (see
-// tidal.h) and cannot run on the GUI thread: one worker, one slot for the job
-// to do, and results come back via gui_post() (lv_async_call is not
-// thread-safe, see gui.h). One slot rather than a queue -- if a second entry is
-// tapped while the first is still loading, the second is the one that matters.
-//
-// Three things differ from Qobuz: login is a code typed elsewhere rather than a
-// password; playlists are identified by UUID rather than by number; and a
-// track's address is a manifest that can be a file or a list of segments, so it
-// travels in a large struct instead of a string.
-// ---------------------------------------------------------------------------
+// TIDAL UI. A single worker handles blocking jobs; new requests replace pending jobs.
+// Results return via gui_post(), not a cross-thread LVGL call.
+// TIDAL uses device-code login, UUID playlists, and FILE or DASH playback.
 
 #define TIDAL_PAGE_LIMIT 50
 // Cap on held entries: four pages, like the radio stations. Reaching the end
@@ -75,9 +65,7 @@ static lv_obj_t *search_screen;
 // of the variable (grid_entry_t.target), as for every other page.
 lv_obj_t *tidal_screen;
 
-// ---------------------------------------------------------------------------
 // the worker
-// ---------------------------------------------------------------------------
 
 typedef enum {
 	JOB_NONE = 0,
@@ -105,6 +93,7 @@ typedef enum {
 	JOB_DOWNLOAD_ALBUM_LIST,
 	JOB_LINK_KEPT_ALBUMS,
 	JOB_REFRESH_KEPT_ALBUM,
+	JOB_REMOVE_KEPT_ALBUM,
 } job_kind_t;
 
 typedef struct {
@@ -122,7 +111,7 @@ typedef struct {
 	tidal_album_t album_hint;
 	int offset; // which entry this page starts at: 0 = new list
 	int download_quality;
-	bool background;
+	bool background, reindex_kept;
 } job_t;
 
 static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -219,6 +208,7 @@ static pthread_cond_t result_taken = PTHREAD_COND_INITIALIZER;
 static job_kind_t result_kind;
 static char result_error[256];
 static char result_title[160];
+static bool result_kept_refresh;
 static tidal_album_t changed_saved_album;
 static bool saved_added;
 
@@ -261,12 +251,10 @@ static unsigned submit(const job_t *job) {
 	return serial;
 }
 
-// ---------------------------------------------------------------------------
 // the busy veil
 //
 // List requests and playback startup block another tap while they wait.
 // Login has its own spinner on the code page.
-// ---------------------------------------------------------------------------
 
 static lv_obj_t *busy_layer;
 static lv_obj_t *busy_label;
@@ -314,9 +302,7 @@ static void build_busy_layer(void) {
 	lv_obj_set_style_text_color(busy_label, lv_color_white(), 0);
 }
 
-// ---------------------------------------------------------------------------
 // the result list
-// ---------------------------------------------------------------------------
 
 static lv_obj_t *list_container;
 static lv_obj_t *list_title;
@@ -376,14 +362,7 @@ static void duration_text(int seconds, char *out, size_t size) {
 	snprintf(out, size, "%d:%02d", seconds / 60, seconds % 60);
 }
 
-// ---------------------------------------------------------------------------
-// the per-row menu
-//
-// Not every list has something to offer on a row, and those that do offer
-// different things: search results add to favourites, the favourites list
-// removes, "My playlists" deletes. Three actions, two of them irreversible and
-// therefore behind a confirmation.
-// ---------------------------------------------------------------------------
+// Per-row actions; destructive actions require confirmation.
 
 static void run(const job_t *job, const char *waiting_text);
 
@@ -401,7 +380,8 @@ typedef enum {
 	ROW_MENU_ALBUM_ADD,
 	ROW_MENU_ALBUM_REMOVE,
 	ROW_MENU_PLAYLIST_DELETE,
-	ROW_MENU_KEPT_REMOVE, // "remove download" on a kept track
+	ROW_MENU_KEPT_REMOVE,
+	ROW_MENU_KEPT_ALBUM_REMOVE,
 } row_menu_t;
 
 static bool can_link_album_list(job_kind_t kind) {
@@ -432,12 +412,13 @@ static row_menu_t row_menu_kind(job_kind_t kind) {
 		return ROW_MENU_PLAYLIST_DELETE;
 	case JOB_KEPT_TRACKS:
 		return ROW_MENU_KEPT_REMOVE;
+	case JOB_KEPT_ALBUMS:
+		return ROW_MENU_KEPT_ALBUM_REMOVE;
 	default:
 		return ROW_MENU_NONE;
 	}
 }
 
-// The row the menu was opened on. Only one: the menu is modal.
 static int menu_index = -1;
 
 static char sync_message[192];
@@ -589,9 +570,7 @@ static void do_playlist_delete(void *user) {
 	tidalsync_playlist_remove(result_playlists[menu_index].id, row_sync_done, (void *)(intptr_t)1);
 }
 
-// ---------------------------------------------------------------------------
 // downloads ("keep on card")
-// ---------------------------------------------------------------------------
 
 // One track queued from its row menu. A toast because the list does not
 // change.
@@ -772,8 +751,29 @@ static void ask_kept_remove(void *user) {
 	confirm_show("tidal_remove_download", message, "remove", do_kept_remove, NULL);
 }
 
-// The two destructive actions ask first: an accidental tap on the three dots
-// must not delete a playlist.
+static job_t album_to_remove;
+static void do_kept_album_remove(void *user) {
+	(void)user;
+	run(&album_to_remove, "loading");
+}
+static void ask_kept_album_remove(void *user) {
+	album_to_remove = (job_t){.kind = JOB_REMOVE_KEPT_ALBUM};
+	if (user) {
+		const job_t *album = user;
+		album_to_remove = *album;
+		album_to_remove.kind = JOB_REMOVE_KEPT_ALBUM;
+	} else {
+		if (menu_index < 0 || menu_index >= result_count) return;
+		const tidal_album_t *album = &result_albums[menu_index];
+		snprintf(album_to_remove.text, sizeof(album_to_remove.text), "%s", album->title);
+		snprintf(album_to_remove.artist, sizeof(album_to_remove.artist), "%s", album->artist);
+		snprintf(album_to_remove.id_text, sizeof(album_to_remove.id_text), "%s", album->id_text);
+	}
+	char message[TIDAL_TITLE_MAX + 160];
+	snprintf(message, sizeof(message), tr("tidal_album_remove_note"), album_to_remove.text);
+	confirm_show("tidal_remove_album_download", message, "delete", do_kept_album_remove, NULL);
+}
+
 static void ask_track_remove(void *user) {
 	(void)user;
 	if (menu_index < 0 || menu_index >= result_count) {
@@ -876,6 +876,9 @@ static void row_menu_cb(lv_event_t *e) {
 		items[0].label = "delete_playlist";
 		items[0].action = ask_playlist_delete;
 		items[count++] = (popover_item_t){.label = "tidal_download_playlist", .action = do_playlist_download};
+		break;
+	case ROW_MENU_KEPT_ALBUM_REMOVE:
+		items[0] = (popover_item_t){.label = "tidal_remove_album_download", .action = ask_kept_album_remove};
 		break;
 	case ROW_MENU_KEPT_REMOVE:
 		items[0].label = "tidal_remove_download";
@@ -1400,9 +1403,7 @@ static void make_activity_badge(album_badge_t *badge) {
 	lv_obj_set_hidden(badge->queue, true);
 }
 
-// `from` is the first row to create: 0 rebuilds everything, a higher value
-// appends the new rows at the bottom without touching the others -- which is
-// what keeps the scroll position steady when the next page arrives.
+// Append later pages without rebuilding earlier rows or losing scroll position.
 static void track_activity_badge(const tidal_track_t *track, lv_obj_t *subtitle, const char *detail, bool show_kept) {
 	album_badge_t *badge = &album_badges[album_badge_count++];
 	*badge = (album_badge_t){.label = subtitle, .track_id = track->id, .total = 1, .show_kept = show_kept};
@@ -1457,7 +1458,7 @@ static void fill_list(int from) {
 	lv_obj_set_hidden(list_album_menu, !result_kept_album && !can_link_album_list(result_kind));
 
 	for (int i = from; i < result_count; i++) {
-		char detail[400];
+		char detail[400], size[24] = "";
 
 		switch (result_kind) {
 		case JOB_SEARCH_TRACKS:
@@ -1467,8 +1468,9 @@ static void fill_list(int from) {
 		case JOB_KEPT_TRACKS: {
 			const tidal_track_t *t = &result_tracks[i];
 			if (result_kind == JOB_KEPT_TRACKS) {
-				snprintf(detail, sizeof(detail), "%s%s%s", t->artist,
-						 t->artist[0] && t->album[0] ? " · " : "", t->album);
+				if (t->disk_bytes) storage_size_format(t->disk_bytes, size, sizeof(size));
+				snprintf(detail, sizeof(detail), "%s%s%s%s%s", size, size[0] ? " · " : "",
+						 t->artist, t->artist[0] && t->album[0] ? " · " : "", t->album);
 				lv_obj_t *subtitle = make_row(t->title, detail, t->cover, false, i);
 				track_activity_badge(t, subtitle, detail, false);
 				break;
@@ -1488,7 +1490,8 @@ static void fill_list(int from) {
 			break;
 		}
 		case JOB_KEPT_ARTISTS:
-			make_row(result_albums[i].title, NULL, NULL, false, i);
+			storage_size_format(result_albums[i].disk_bytes, size, sizeof(size));
+			make_row(result_albums[i].title, result_albums[i].disk_bytes ? size : NULL, NULL, false, i);
 			break;
 		case JOB_KEPT_PLAYLISTS:
 			make_row(result_playlists[i].name, NULL, NULL, false, i);
@@ -1502,7 +1505,9 @@ static void fill_list(int from) {
 			const tidal_album_t *a = &result_albums[i];
 			album_badge_t *badge = &album_badges[album_badge_count++];
 			*badge = (album_badge_t){0};
-			snprintf(badge->detail, sizeof(badge->detail), "%s%s%s", a->artist, a->released[0] ? " · " : "", a->released);
+			if (result_kind == JOB_KEPT_ALBUMS && a->disk_bytes) storage_size_format(a->disk_bytes, size, sizeof(size));
+			snprintf(badge->detail, sizeof(badge->detail), "%s%s%s%s%s", size, size[0] && a->artist[0] ? " · " : "",
+				a->artist, a->released[0] ? " · " : "", a->released);
 			snprintf(badge->id, sizeof(badge->id), "%s", a->id_text);
 			badge->total = a->track_count;
 			badge->local_folder = a->local_folder;
@@ -1530,23 +1535,16 @@ static void fill_list(int from) {
 
 	refresh_album_badges();
 
-	// Covers for the visible rows. Must run once the rows exist and LVGL has
-	// computed the layout, because this reads coordinates.
+	// Request covers after row coordinates are available.
 	lv_obj_update_layout(list_container);
 	art_request_visible();
 
-	if (result_count == 0) {
-		lv_obj_set_hidden(list_empty, false);
-	} else {
-		lv_obj_set_hidden(list_empty, true);
-	}
+	lv_obj_set_hidden(list_empty, result_count != 0 || result_kept_refresh);
 
 	lv_label_set_text(list_title, result_title);
 }
 
-// ---------------------------------------------------------------------------
 // what comes back from the worker, on the GUI thread
-// ---------------------------------------------------------------------------
 
 static void job_result_taken(void) {
 	pthread_mutex_lock(&job_lock);
@@ -1636,10 +1634,15 @@ static void offer_download_batch(void) {
 
 static void job_done_cb(void *user) {
 	(void)user;
-	// Before reading any result_*: from here on the worker is held and nothing
-	// writes underneath. It is released on the way out, in job_result_taken().
+	// Hold the worker until job_result_taken() releases the result buffers.
 	if (result_kind != JOB_PLAY && !play_starting) busy_hide();
 
+	if (result_kind == JOB_REMOVE_KEPT_ALBUM) {
+		if (result_error[0]) gui_notify_popup(result_error);
+		job_result_taken();
+		if (lv_screen_active() == list_screen) reload_download_view();
+		return;
+	}
 	if (result_error[0]) {
 		if (result_kind == JOB_PLAY && play_starting == result_serial) {
 			play_starting = 0;
@@ -1653,10 +1656,8 @@ static void job_done_cb(void *user) {
 			job_result_taken();
 			return;
 		}
-		// This returns without fill_list() and without switch_screen(): the
-		// previous list stays on screen, so the history must stay as it was.
-		// list_nav_commit() pushes the step, and only for a page actually
-		// shown.
+		// The previous list stays on screen. Reflect successful links even if a later request failed.
+		if (result_kind == JOB_LINK_KEPT_ALBUMS && downloads_queued > 0) refresh_album_badges();
 		if (job_is_list(result_kind)) {
 			list_nav_drop();
 		}
@@ -1732,28 +1733,28 @@ static void job_done_cb(void *user) {
 
 	default:
 		fill_list(result_from);
-		// A full last page probably means another one follows; a short one
-		// means the list really ended and nothing more is requested.
+		// Request another page after a full one.
 		page_loading = false;
 		page_more = restored_snapshot ? restored_more : result_count < TIDAL_MAX_HELD && (result_kind == JOB_SAVED_ALBUMS ? saved_cursor[0] != 0 : result_count - result_from == TIDAL_PAGE_LIMIT);
 		list_nav_commit();
-		cache_save_current();
-		if (lv_screen_active() != list_screen && result_from == 0) {
-			switch_screen(list_screen);
-		}
+		if (lv_screen_active() != list_screen && result_from == 0) switch_screen(list_screen);
+		if (result_kept_refresh) {
+			job_t refresh = {.kind = JOB_KEPT_ALBUMS, .background = true};
+			page_more = false;
+			lv_obj_set_hidden(refresh_spinner, false);
+			submit(&refresh);
+		} else cache_save_current();
 		break;
 	}
 	job_result_taken();
 }
 
-// ---------------------------------------------------------------------------
 // playback
 //
 // The tapped track downloads and starts on its own. The ones after it in the
 // same list download while it plays and queue up as they arrive, so an album
 // plays straight through without waiting for the whole thing before the first
 // note.
-// ---------------------------------------------------------------------------
 
 // How many tracks to prefetch. Two and not four: a hi-res track runs to about
 // a hundred and ninety megabytes, and four ahead fills the cache (and the
@@ -1900,7 +1901,6 @@ static void play_started_async(void *user) {
 }
 
 
-// ---------------------------------------------------------------------------
 // prefetch, on its own thread
 //
 // Not on the worker that serves taps: prefetching waits its turn among the
@@ -1908,7 +1908,6 @@ static void play_started_async(void *user) {
 // for all that time tapping another entry would do nothing. The worker always
 // responds, and this thread checks before every step whether the track it is
 // fetching is still wanted.
-// ---------------------------------------------------------------------------
 
 static pthread_mutex_t prefetch_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t prefetch_ready = PTHREAD_COND_INITIALIZER;
@@ -2419,9 +2418,7 @@ static void *prefetch_main(void *arg) {
 	return NULL;
 }
 
-// ---------------------------------------------------------------------------
 // the worker thread
-// ---------------------------------------------------------------------------
 
 // What is shown on screen while waiting for the code, and what the worker saw
 // at the last poll. Written by the worker, read by the GUI inside the async:
@@ -2562,9 +2559,7 @@ static void *worker_main(void *arg) {
 			pthread_cond_wait(&job_ready, &job_lock);
 		}
 
-		// The previous result must have been taken, or it would be overwritten.
-		// Two seconds of patience and then proceed anyway: see the comment on
-		// result_pending.
+		// Wait up to two seconds for the GUI to consume the previous result.
 		if (result_pending) {
 			struct timespec until;
 			struct timeval now;
@@ -2595,6 +2590,7 @@ static void *worker_main(void *arg) {
 		result_kind = job.kind;
 		result_serial = serial;
 		result_featured_gone = -1;
+		result_kept_refresh = false;
 
 		// Preserve the list behind a failed request.
 		result_kept_revision = tidalcache_kept_revision();
@@ -2602,8 +2598,6 @@ static void *worker_main(void *arg) {
 		char kept_title[sizeof(result_title)];
 		snprintf(kept_title, sizeof(kept_title), "%s", result_title);
 
-		// Where this page starts. 0 is a new list; anything higher continues
-		// the existing one, and only the tail of the array is written.
 		int off = job.offset;
 		if (off < 0 || off >= TIDAL_MAX_HELD) {
 			off = 0;
@@ -2613,14 +2607,10 @@ static void *worker_main(void *arg) {
 			want = TIDAL_PAGE_LIMIT;
 		}
 
-		// Playback does not clear the list: what has to play is exactly the
-		// track held in it, plus the ones after it to prefetch. (Clearing here
-		// makes do_play() a no-op: it finds an empty list and returns
-		// silently.) Nor does an extra page clear it: the old rows stay on
-		// screen and usable while the new ones download.
+		// Playback needs the current list; pagination preserves earlier rows.
 		bool preserve_list = job.kind == JOB_PLAY || job.kind == JOB_DOWNLOAD_ALBUM ||
 			job.kind == JOB_DOWNLOAD_PLAYLIST || job.kind == JOB_DOWNLOAD_ALBUM_LIST || job.kind == JOB_REFRESH_KEPT_ALBUM ||
-			job.kind == JOB_SAVE_ACCOUNT_ALBUM || job.kind == JOB_LINK_KEPT_ALBUMS;
+			job.kind == JOB_SAVE_ACCOUNT_ALBUM || job.kind == JOB_LINK_KEPT_ALBUMS || job.kind == JOB_REMOVE_KEPT_ALBUM;
 		if (!preserve_list && off == 0) {
 			result_count = 0;
 			result_title[0] = '\0';
@@ -2654,7 +2644,7 @@ static void *worker_main(void *arg) {
 			if (!restored_snapshot)
 				n = 0;
 		}
-		if (!restored_snapshot && !wifi_is_connected() && !kept_list(job.kind) && job.kind != JOB_SAVED_ALBUMS && job.kind != JOB_PLAY) {
+		if (!restored_snapshot && !wifi_is_connected() && !kept_list(job.kind) && job.kind != JOB_SAVED_ALBUMS && job.kind != JOB_PLAY && job.kind != JOB_REMOVE_KEPT_ALBUM) {
 			snprintf(result_error, sizeof(result_error), "%s", tr("enable_wi_fi_first"));
 		} else switch (job.kind) {
 		case JOB_LOGIN_BEGIN:
@@ -2781,8 +2771,11 @@ static void *worker_main(void *arg) {
 
 		case JOB_KEPT_ALBUMS:
 		case JOB_KEPT_ARTISTS:
-			n = job.kind == JOB_KEPT_ALBUMS && !off && !job.artist[0] ? tidal_kept_albums_first(tidal_card_root(), result_albums, want) :
-				tidalcache_kept_groups(result_albums + off, want, off, job.kind == JOB_KEPT_ARTISTS, job.artist[0] ? job.artist : NULL);
+			if (job.kind != JOB_KEPT_ALBUMS || off || job.artist[0])
+				n = tidalcache_kept_groups(result_albums + off, want, off, job.kind == JOB_KEPT_ARTISTS, job.artist[0] ? job.artist : NULL, NULL);
+			else if (job.reindex_kept)
+				n = tidal_kept_albums_scan(tidal_card_root(), result_albums, want, NULL);
+			else n = tidal_kept_albums_snapshot(tidal_card_root(), result_albums, want, &result_kept_refresh);
 			snprintf(result_title, sizeof(result_title), "%.159s", job.text[0] ? job.text : tr(job.kind == JOB_KEPT_ARTISTS ? "artists" : "tidal_downloads"));
 			break;
 		case JOB_KEPT_PLAYLISTS:
@@ -2805,6 +2798,14 @@ static void *worker_main(void *arg) {
 			snprintf(result_title, sizeof(result_title), "%.159s", job.text[0] ? job.text : tr("tidal_tracks"));
 			break;
 
+		case JOB_REMOVE_KEPT_ALBUM: {
+			char playing[512] = "";
+			if (audio_get_status() != AUDIO_STATUS_STOPPED) audio_get_current_file(playing, sizeof(playing));
+			const char *id = job.id_text[0] ? job.id_text : job.text;
+			if (tidalkeep_activity(0, id) != TIDALKEEP_IDLE || !tidalcache_remove_album(id, job.artist, playing))
+				snprintf(result_error, sizeof(result_error), "%s", tr("tidal_album_remove_failed"));
+			break;
+		}
 		case JOB_REFRESH_KEPT_ALBUM: {
 			tidal_track_t *page = calloc(TIDAL_PAGE_LIMIT, sizeof(*page));
 			if (!page) {
@@ -2934,7 +2935,6 @@ static void start_worker(void) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // going back
 //
 // All Tidal lists live on one reused screen: search results, an album's
@@ -2945,7 +2945,6 @@ static void start_worker(void) {
 // The page keeps its own history: a stack of jobs. The chevron (and the
 // gesture, which goes through the same function) consults this first; only
 // when it is empty does back actually leave the page.
-// ---------------------------------------------------------------------------
 
 #define LIST_HISTORY_DEPTH 8
 static job_t list_history[LIST_HISTORY_DEPTH];
@@ -2955,6 +2954,7 @@ static job_t current_list_job;
 static void reload_download_view(void) {
 	job_t job = current_list_job;
 	job.offset = 0;
+	job.reindex_kept = true;
 	run(&job, "loading");
 }
 static bool have_current_list;
@@ -3123,6 +3123,7 @@ static bool show_cached_list(const job_t *job) {
 	result_count = entry->count;
 	result_from = 0;
 	result_kept_album = job->kind == JOB_KEPT_TRACKS && job->id == 2;
+	result_kept_refresh = false;
 	const char *title = job->kind == JOB_FAV_ALBUMS ? tr("favourite_albums") : job->kind == JOB_FAV_TRACKS ? tr("favourite_tracks") :
 		job->kind == JOB_SAVED_ALBUMS ? tr("tidal_saved_for_later") : job->text[0] ? job->text :
 		tr(job->kind == JOB_KEPT_ALBUMS ? "tidal_downloads" : job->kind == JOB_KEPT_ARTISTS ? "artists" : job->kind == JOB_KEPT_TRACKS ? "tidal_tracks" : "tidal");
@@ -3151,6 +3152,7 @@ typedef struct {
 	unsigned serial;
 	int count;
 	int limit;
+	unsigned kept_revision;
 	char cursor[512];
 	void *rows;
 } background_result_t;
@@ -3162,13 +3164,15 @@ static void apply_background_list(void *user) {
 	pthread_mutex_unlock(&job_lock);
 	if (current) lv_obj_set_hidden(refresh_spinner, true);
 	lv_indev_t *pointer = lv_indev_get_next(NULL);
-	if (current && result->count >= 0 && (!pointer || lv_indev_get_state(pointer) != LV_INDEV_STATE_PRESSED) &&
+	bool kept = result->job.kind == JOB_KEPT_ALBUMS;
+	if (current && kept && result->count < 0) gui_notify_popup("tidal_saved_failed");
+	if (current && result->count >= 0 && ((kept && !result_count) || !pointer || lv_indev_get_state(pointer) != LV_INDEV_STATE_PRESSED) &&
 		lv_screen_active() == list_screen && have_current_list &&
 		same_cached_list(&result->job, &current_list_job) && !switcher_back_drag_active() && !player_sheet_drag_active()) {
 		size_t bytes = cache_row_size(result->job.kind) * result->count;
 		void *rows = cache_result_rows(result->job.kind);
 		bool same_prefix = result_count >= result->count && !memcmp(rows, result->rows, bytes);
-		if (!same_prefix || (result->job.kind == JOB_SAVED_ALBUMS && strcmp(result->cursor, saved_cursor)) || (result_count != result->count && (album_collection(result->job.kind) || result->count < result->limit)) || (album_collection(result->job.kind) && local_only_snapshot)) {
+		if (kept || !same_prefix || (result->job.kind == JOB_SAVED_ALBUMS && strcmp(result->cursor, saved_cursor)) || (result_count != result->count && (album_collection(result->job.kind) || result->count < result->limit)) || (album_collection(result->job.kind) && local_only_snapshot)) {
 			int scroll = lv_obj_get_scroll_y(list_container);
 			memcpy(rows, result->rows, bytes);
 			result_count = result->count;
@@ -3176,6 +3180,8 @@ static void apply_background_list(void *user) {
 			result_from = 0;
 			page_more = false;
 			page_loading = false;
+			result_kept_refresh = false;
+			if (kept) result_kept_revision = result->kept_revision;
 			fill_list(0);
 			restored_snapshot = false;
 			local_only_snapshot = false;
@@ -3190,6 +3196,14 @@ static void apply_background_list(void *user) {
 	free(result);
 }
 
+// Finish indexing if the user simply leaves; yield when navigation needs the worker.
+static bool kept_refresh_should_yield(void) {
+	pthread_mutex_lock(&job_lock);
+	bool queued = have_pending && !pending.background;
+	pthread_mutex_unlock(&job_lock);
+	return queued;
+}
+
 static void background_list(const job_t *job, unsigned serial) {
 	background_result_t *result = calloc(1, sizeof(*result));
 	if (!result) return;
@@ -3198,7 +3212,10 @@ static void background_list(const job_t *job, unsigned serial) {
 	result->limit = job->kind == JOB_SAVED_ALBUMS ? TIDAL_MAX_HELD : TIDAL_PAGE_LIMIT;
 	result->rows = calloc(result->limit, cache_row_size(job->kind));
 	result->count = -1;
-	if (result->rows && wifi_is_connected()) {
+	if (result->rows && job->kind == JOB_KEPT_ALBUMS) {
+		result->kept_revision = tidalcache_kept_revision();
+		result->count = tidal_kept_albums_scan(tidal_card_root(), result->rows, result->limit, kept_refresh_should_yield);
+	} else if (result->rows && wifi_is_connected()) {
 		switch (job->kind) {
 		case JOB_FAV_ALBUMS: {
 			tidal_album_t *albums = result->rows;
@@ -3226,9 +3243,7 @@ static void background_list(const job_t *job, unsigned serial) {
 	}
 }
 
-// Preview for the back swipe: is there a step to consume inside the page? It
-// moves nothing -- it only stops another screen's page being drawn under the
-// finger.
+// Preview Back without consuming a history step.
 static bool list_back_has_step(void) { return play_starting || list_history_len > 0; }
 
 static bool list_back_guard(void) {
@@ -3238,9 +3253,7 @@ static bool list_back_guard(void) {
 		have_current_list = false;
 		return false; // nothing underneath: leave the page
 	}
-	// The step below is only peeked at; list_nav_commit() consumes it once
-	// that list has actually come back. Removing it here and then failing to
-	// reload would lose that step back forever.
+	// Only consume the Back step after the list is shown.
 	job_t previous = list_history[list_history_len - 1];
 	inflight_job = previous;
 	inflight_valid = true;
@@ -3257,8 +3270,7 @@ static bool list_back_guard(void) {
 
 static void run(const job_t *job, const char *waiting_text) {
 	if (play_starting) return;
-	// A job opening another list while one is already open: the previous one
-	// has to be remembered -- but when the new one is visible, not now.
+	// Record the previous list when the new one is actually shown.
 	if (job_is_list(job->kind)) {
 		inflight_job = *job;
 		inflight_valid = true;
@@ -3266,8 +3278,7 @@ static void run(const job_t *job, const char *waiting_text) {
 		inflight_replace = false;
 	}
 
-	// A new list is starting: the old one's pagination must not fire while
-	// waiting.
+	// Do not paginate the old list while opening a new one.
 	if (job_is_list(job->kind)) {
 		page_more = false;
 		page_loading = false;
@@ -3281,8 +3292,7 @@ static void run(const job_t *job, const char *waiting_text) {
 			gui_notify_popup("cannot_start_the_request");
 			return;
 		}
-		// Show feedback during the manifest request and initial buffering,
-		// not for the rest of the download or the artwork request.
+		// Show feedback only until playback starts.
 		play_starting = submit(job);
 		busy_show("loading");
 		return;
@@ -3293,28 +3303,18 @@ static void run(const job_t *job, const char *waiting_text) {
 	submit(job);
 }
 
-// Another page when the scroll nears the bottom, like the radio. No veil and
-// no history -- it is the same list continuing, not a new one (inflight is
-// deliberately left off so list_nav_commit() does not count the continuation
-// as a step forward), and the existing rows stay usable meanwhile.
+// Page near the bottom without a veil or new history entry.
 static void maybe_load_more(void) {
-	if (play_starting || page_loading || grouping_rows || !page_more || !lv_obj_is_hidden(refresh_spinner)) {
-		return;
-	}
+	if (play_starting || page_loading || grouping_rows || !page_more || !lv_obj_is_hidden(refresh_spinner)) return;
 	if ((!kept_list(list_kind) && !wifi_is_connected()) || lv_screen_active() != list_screen || !have_current_list || !job_is_list(current_list_job.kind)) {
 		return;
 	}
-	// A sideways drag (back, or pulling in the player) moves this list too:
-	// that is not a request for more rows.
+	// Ignore sideways gestures.
 	if (player_sheet_drag_active() || switcher_back_drag_active()) {
 		return;
 	}
-	// Less than one screen from the bottom is enough: the request takes a
-	// moment, and reaching the last row only to find the list stops there is
-	// exactly what this replaces.
-	if (lv_obj_get_scroll_bottom(list_container) > lv_obj_get_height(list_container)) {
-		return;
-	}
+	// Start the request one screen before the end.
+	if (lv_obj_get_scroll_bottom(list_container) > lv_obj_get_height(list_container)) return;
 	page_loading = true;
 	job_t job = current_list_job;
 	job.offset = result_count;
@@ -3322,9 +3322,7 @@ static void maybe_load_more(void) {
 	submit(&job);
 }
 
-// ---------------------------------------------------------------------------
 // taps
-// ---------------------------------------------------------------------------
 
 static void row_clicked_cb(lv_event_t *e) {
 	// A gesture that ends over a row is not a tap on the row: events bubble, so
@@ -3407,9 +3405,7 @@ static void row_clicked_cb(lv_event_t *e) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // search
-// ---------------------------------------------------------------------------
 
 static lv_obj_t *search_field;
 static lv_obj_t *search_clear_btn; // the x that empties it
@@ -3549,7 +3545,6 @@ static void build_search_page(gui_config_t *cfg) {
 	theme_register_refresh(paint_search_pills);
 }
 
-// ---------------------------------------------------------------------------
 // login
 //
 // Nothing is typed here: Tidal closed direct login for third-party programs,
@@ -3564,7 +3559,6 @@ static void build_search_page(gui_config_t *cfg) {
 // The polling stops when the page is left, or it would be one request every two
 // seconds forever, and sooner or later a login succeeding by itself on a page
 // nobody is looking at.
-// ---------------------------------------------------------------------------
 
 static lv_obj_t *login_hint;
 // The login QR. 200 px on a 480 px screen: large enough for a camera to read
@@ -3881,9 +3875,7 @@ static void open_login_cb(lv_event_t *e) {
 	login_start();
 }
 
-// ---------------------------------------------------------------------------
 // the main page
-// ---------------------------------------------------------------------------
 
 static lv_obj_t *home_container;
 static lv_obj_t *settings_btn;
@@ -3945,13 +3937,11 @@ static lv_obj_t *corner_button(lv_obj_t *screen, gui_config_t *cfg, int slot, co
 	return button;
 }
 
-// ---------------------------------------------------------------------------
 // Tidal settings
 //
 // The corner holds the gear (as on the Music page) and the magnifier; this
 // page holds what is done once a year: quality as pills, like every other
 // choice between alternatives in this interface, and sign-out as a row.
-// ---------------------------------------------------------------------------
 
 static lv_obj_t *tsettings_screen;
 static lv_obj_t *quality_pills[4];
@@ -4310,10 +4300,11 @@ static void list_album_menu_cb(lv_event_t *e) {
 		popover_show(lv_event_get_current_target(e), &item, 1);
 	} else {
 		const popover_item_t items[] = {
+			{.label = "tidal_remove_album_download", .action = ask_kept_album_remove, .user = &current_list_job},
 			{.label = "tidal_album_refresh", .action = refresh_kept_album},
 			{.label = "tidal_download_album", .action = download_kept_album},
 		};
-		int count = current_list_job.id_text[0] && tidal_logged_in() && wifi_is_connected() ? 2 : 1;
+		int count = current_list_job.id_text[0] && tidal_logged_in() && wifi_is_connected() ? 3 : 2;
 		popover_show(lv_event_get_current_target(e), items, count);
 	}
 }

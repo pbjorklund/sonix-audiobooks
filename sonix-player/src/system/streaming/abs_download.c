@@ -1,4 +1,3 @@
-// ---------------------------------------------------------------------------
 // Workstream 2 — Audiobookshelf download queue: storage foundation (§8).
 //
 // See abs_download.h for the public contract. Implementation notes:
@@ -40,7 +39,6 @@
 // quiesce_storage() persists the active job in the restart-clean state, closes
 // the database and disarms the module; every successful re-init runs the §8.2
 // idempotent recovery and raises the card generation.
-// ---------------------------------------------------------------------------
 
 #include "abs_download.h"
 #include "src/system/net/network_ready.h"
@@ -152,9 +150,7 @@ static const char *const FILE_PENDING = "pending";
 static const char *const FILE_WRITING = "writing";
 static const char *const FILE_COMPLETE = "complete";
 
-// ---------------------------------------------------------------------------
 // Module state. Everything below is guarded by `lock`.
-// ---------------------------------------------------------------------------
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t work_cv = PTHREAD_COND_INITIALIZER;
@@ -193,7 +189,7 @@ static abs_download_state_t active_state; // mirror of jobs[active].state
 static bool active_auth_done;           // auth snapshot resolved for this attempt
 static abs_auth_snapshot_t active_auth; // worker RAM only, never on disk
 static bool active_auth_held;
-enum { STOP_NONE = 0, STOP_PAUSE = 1, STOP_CANCEL = 2 };
+enum { STOP_NONE = 0, STOP_PAUSE = 1, STOP_CANCEL = 2, STOP_CLEAR };
 static int active_stop;                 // what a PAUSING row resolves to
 
 static volatile int op_cancel;          // published into op contexts; stored atomically
@@ -229,9 +225,7 @@ static void cv_signal(void) { pthread_cond_broadcast(&work_cv); }
 // helpers, while abs_download_card_path() sits with the path builders.
 static bool storage_stale_locked(void);
 
-// ---------------------------------------------------------------------------
 // Small helpers
-// ---------------------------------------------------------------------------
 
 static long long now_ms(void) {
 	struct timespec ts;
@@ -537,9 +531,7 @@ static bool job_file_path(const abs_download_job_t *j, const char *name, const c
 	return card_path(dest, out, size);
 }
 
-// ---------------------------------------------------------------------------
 // Database plumbing
-// ---------------------------------------------------------------------------
 
 static bool db_exec(const char *sql) {
 	if (!db) {
@@ -635,9 +627,7 @@ static const char *col_text(sqlite3_stmt *stmt, int index) {
 	return text ? text : "";
 }
 
-// ---------------------------------------------------------------------------
 // DOWNLOAD_JOB row mapping
-// ---------------------------------------------------------------------------
 
 static abs_download_state_t state_from_sql(const char *s) {
 	for (int i = 0; i < ABS_DL_STATE_COUNT; i++) {
@@ -712,7 +702,8 @@ static void reload_locked(void) {
 	jobs_count = 0;
 	active_id = 0;
 	active_state = ABS_DL_QUEUED;
-	sqlite3_stmt *stmt = prepare_locked("SELECT * FROM DOWNLOAD_JOB ORDER BY seq");
+	sqlite3_stmt *stmt = prepare_locked("SELECT j.*, (SELECT COALESCE(SUM(final_size),0) FROM DOWNLOAD_FILE "
+		"WHERE job_id=j.id AND state='complete' AND final_size>0) FROM DOWNLOAD_JOB j ORDER BY seq");
 	int rc = SQLITE_ERROR;
 	if (stmt) {
 		while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
@@ -722,6 +713,7 @@ static void reload_locked(void) {
 			}
 			abs_download_job_t *j = &jobs[jobs_count++];
 			job_from_row(stmt, j);
+			j->committed_bytes = sqlite3_column_int64(stmt, sqlite3_column_count(stmt) - 1);
 			if (j->id == live_id && j->state == ABS_DL_DOWNLOADING && j->file_index == live_file) {
 				j->bytes_done = live_done;
 				j->bytes_total = live_total;
@@ -812,9 +804,7 @@ static abs_download_job_t *job_by_id_locked(long long id) {
 	return NULL;
 }
 
-// ---------------------------------------------------------------------------
 // DOWNLOAD_FILE rows
-// ---------------------------------------------------------------------------
 
 int abs_download_job_files(long long job_id, abs_download_file_t *out, int max) {
 	if (!out || max <= 0) {
@@ -882,9 +872,7 @@ static void reset_writing_file_locked(long long job_id) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // Restart recovery (§8.2 recovery table). Idempotent; one transaction at init.
-// ---------------------------------------------------------------------------
 
 // One job's file/destination reconciliation:
 // - a `writing` record whose final file exists is accepted only with a known,
@@ -1085,9 +1073,7 @@ static bool recover_locked(void) {
 	return db_exec("COMMIT");
 }
 
-// ---------------------------------------------------------------------------
 // Enqueue (§8.1: durable intent, dedup, capacity before network)
-// ---------------------------------------------------------------------------
 
 static bool copy_request_string(char *out, size_t size, const char *value, bool required, const char *what,
 								char *error, size_t error_size) {
@@ -1316,13 +1302,11 @@ bool abs_download_enqueue_episode(const abs_download_enqueue_t *req, long long *
 	return run_enqueue(req, false, job_id_out, deduped_out, error, error_size);
 }
 
-// ---------------------------------------------------------------------------
 // Commands
-// ---------------------------------------------------------------------------
 
 static bool command_ready_locked(char *error, size_t error_size) {
 	if (!armed || storage_stale_locked()) {
-		snprintf(error, error_size, "Download storage is not available");
+		if (error_size) snprintf(error, error_size, "Download storage is not available");
 		return false;
 	}
 	return true;
@@ -1466,9 +1450,7 @@ static bool cancel_inactive_locked(abs_download_job_t *j) {
 	return ok;
 }
 
-// Active cancel: PAUSING + the cancel flag + the wake; the worker records
-// CANCELLED after the transfer acknowledges and cleans the job-owned .part
-// (§8.1).
+// Request cancellation; the worker owns the stop and partial-file cleanup.
 static bool cancel_active_locked(abs_download_job_t *j) {
 	j->state = ABS_DL_PAUSING;
 	bool ok = apply_job_locked(j);
@@ -1521,6 +1503,19 @@ bool abs_download_cancel(long long job_id, char *error, size_t error_size) {
 	return ok;
 }
 
+// Inside a DB transaction. Completed audio and playback state are not touched.
+static bool erase_job_locked(const abs_download_job_t *j) {
+	delete_job_parts_locked(j);
+	const char *sql[] = {"DELETE FROM DOWNLOAD_FILE WHERE job_id=?", "DELETE FROM DOWNLOAD_JOB WHERE id=?"};
+	for (size_t i = 0; i < sizeof(sql) / sizeof(*sql); i++) {
+		sqlite3_stmt *del = prepare_locked(sql[i]);
+		bool ok = del && sqlite3_bind_int64(del, 1, j->id) == SQLITE_OK && sqlite3_step(del) == SQLITE_DONE;
+		sqlite3_finalize(del);
+		if (!ok) return false;
+	}
+	return true;
+}
+
 bool abs_download_remove(long long job_id, char *error, size_t error_size) {
 	if (error_size) {
 		error[0] = '\0';
@@ -1545,30 +1540,39 @@ bool abs_download_remove(long long job_id, char *error, size_t error_size) {
 		pthread_mutex_unlock(&lock);
 		return false;
 	}
-	// Drop partial files before their DB rows; preserve completed media and progress.
-	db_exec("BEGIN");
-	delete_job_parts_locked(j);
-	sqlite3_stmt *del = prepare_locked("DELETE FROM DOWNLOAD_FILE WHERE job_id=?");
-	if (del) {
-		sqlite3_bind_int64(del, 1, (sqlite3_int64)job_id);
-		sqlite3_step(del);
-		sqlite3_finalize(del);
-	}
-	del = prepare_locked("DELETE FROM DOWNLOAD_JOB WHERE id=?");
-	if (del) {
-		sqlite3_bind_int64(del, 1, (sqlite3_int64)job_id);
-		sqlite3_step(del);
-		sqlite3_finalize(del);
-	}
-	ok = db_exec("COMMIT");
-	if (!ok) {
-		db_exec("ROLLBACK");
-	} else {
-
+	ok = db_exec("BEGIN IMMEDIATE") && erase_job_locked(j) && db_exec("COMMIT");
+	if (!ok) db_exec("ROLLBACK");
+	else {
 		if (storage_paused) {
 			storage_paused = false;
 		}
 		reload_locked();
+		cv_signal();
+	}
+	pthread_mutex_unlock(&lock);
+	return ok;
+}
+
+bool abs_download_clear_podcast_queue(void) {
+	pthread_mutex_lock(&lock);
+	if (!command_ready_locked(NULL, 0)) { pthread_mutex_unlock(&lock); return false; }
+	bool ok = db_exec("BEGIN IMMEDIATE"), paused = false;
+	for (int i = 0; ok && i < jobs_count; i++) {
+		const abs_download_job_t *j = &jobs[i];
+		if (!strcmp(j->kind, ABS_DL_KIND_EPISODE) && j->state != ABS_DL_DONE && j->id != active_id)
+			ok = erase_job_locked(j);
+		else paused |= j->state == ABS_DL_PAUSED && !strcmp(j->error_stage, "write");
+	}
+	if (!(ok = ok && db_exec("COMMIT"))) db_exec("ROLLBACK");
+	else {
+		storage_paused &= paused;
+		reload_locked();
+		abs_download_job_t *j = active_id ? job_by_id_locked(active_id) : NULL;
+		// Let finalization publish already-committed audio and its manifest.
+		if (j && j->state != ABS_DL_FINALIZING && !strcmp(j->kind, ABS_DL_KIND_EPISODE)) {
+			ok = cancel_active_locked(j);
+			if (ok) active_stop = STOP_CLEAR;
+		}
 		cv_signal();
 	}
 	pthread_mutex_unlock(&lock);
@@ -1672,9 +1676,7 @@ bool abs_download_clear_finished_kind(const char *kind, char *error, size_t erro
 	return ok;
 }
 
-// ---------------------------------------------------------------------------
 // Snapshot and status (§8.5)
-// ---------------------------------------------------------------------------
 
 bool abs_download_snapshot_update(abs_download_snapshot_t *out, bool *changed) {
 	if (!out) return false;
@@ -1842,7 +1844,6 @@ void abs_download_network_changed(void) {
 	pthread_mutex_unlock(&lock);
 }
 
-// ---------------------------------------------------------------------------
 // Scan-completion import coordinator (§8.3 line 556)
 //
 // The one consumer of the DONE row's own values. Where the 0.5.0 page kept a
@@ -1865,7 +1866,6 @@ void abs_download_network_changed(void) {
 // import that can no longer be committed stays index_pending=1 on the closed
 // card — the next init's recovery preserves it and the next completed scan
 // imports it.
-// ---------------------------------------------------------------------------
 
 static int import_pending(bool episodes_only, char *error, size_t error_size) {
 	if (error_size) {
@@ -1961,9 +1961,7 @@ int abs_download_import_pending(char *error, size_t error_size) {
 	return import_pending(false, error, error_size);
 }
 
-// ---------------------------------------------------------------------------
 // Worker engine (§8.1: one persistent worker, one active job, one active file)
-// ---------------------------------------------------------------------------
 
 void abs_download_op_progress(const abs_download_op_ctx_t *ctx, long long done, long long total) {
 	if (!ctx || ctx->job_id <= 0) {
@@ -2065,7 +2063,11 @@ static bool ack_pause_locked(void) {
 		return false;
 	}
 	int intent = active_stop;
-	bool cancelled = intent == STOP_CANCEL;
+	if (intent == STOP_CLEAR && db_exec("BEGIN IMMEDIATE")) {
+		if (erase_job_locked(&active_job) && db_exec("COMMIT")) { end_attempt_locked(); return true; }
+		db_exec("ROLLBACK");
+	}
+	bool cancelled = intent == STOP_CANCEL || intent == STOP_CLEAR;
 	turn_wait = false; // a parked step never reached an op; the ack may run immediately
 
 	db_exec("BEGIN");
@@ -2827,9 +2829,7 @@ static void *worker_main(void *unused) {
 	return NULL;
 }
 
-// ---------------------------------------------------------------------------
 // Lifecycle
-// ---------------------------------------------------------------------------
 
 bool abs_download_init(const abs_download_config_t *config) {
 	pthread_mutex_lock(&lock);
@@ -2968,7 +2968,7 @@ void abs_download_quiesce_storage(void) {
 		abs_download_job_t j;
 		if (active_take_locked()) {
 			j = active_job;
-			bool cancelled = active_stop == STOP_CANCEL;
+			bool cancelled = active_stop == STOP_CANCEL || active_stop == STOP_CLEAR;
 			bool paused = active_stop == STOP_PAUSE;
 			db_exec("BEGIN");
 			reset_writing_file_locked(j.id);
