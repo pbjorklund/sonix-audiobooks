@@ -1465,13 +1465,6 @@ static void pod_home_refresh_cb(lv_event_t *e) {
 	request_podcast_ex(JOB_POD_HOME_REFRESH, 0, NULL, true);
 }
 
-static void pod_actions_cb(lv_event_t *e) {
-	if (busy || pod_error || (view != VIEW_POD_EPISODES && view != VIEW_POD_LATEST)) return;
-	const popover_item_t items[] = {{.label = "tidal_album_refresh", .action = pod_refresh},
-		{.label = "abs_podcast_bulk_download", .action = pod_bulk_download}};
-	popover_show(lv_event_get_current_target(e), items, 2);
-}
-
 static bool pod_has_download(const abs_episode_row_t *episode);
 
 static void pod_row_download(void *user, int index, lv_obj_t *button) {
@@ -1669,9 +1662,19 @@ static void pod_remove_plan(void *user) {
 	pod_request_removal(pod_remove_show, (bool)(intptr_t)user);
 }
 
-static void pod_remove_played_cb(lv_event_t *e) {
-	(void)e;
+static void pod_remove_played(void *user) {
+	(void)user;
 	pod_request_removal(NULL, true);
+}
+
+static void pod_actions_cb(lv_event_t *e) {
+	if (busy || pod_error) return;
+	lv_obj_t *button = lv_event_get_current_target(e);
+	const popover_item_t items[] = {{.label = "tidal_album_refresh", .action = pod_refresh},
+		{.label = "abs_podcast_bulk_download", .action = pod_bulk_download},
+		{.label = "abs_podcast_remove_finished", .action = pod_remove_played}};
+	if (view == VIEW_POD_DOWNLOADS) popover_show(button, &items[2], 1);
+	else if (view == VIEW_POD_EPISODES || view == VIEW_POD_LATEST) popover_show(button, items, 2);
 }
 
 static void pod_show_menu(void *user, int index, lv_obj_t *button) {
@@ -1874,7 +1877,7 @@ static void pod_sort_menu(lv_event_t *e) {
 }
 
 static void draw_podcasts(void) {
-	bool actions = !pod_error && (view == VIEW_POD_EPISODES || view == VIEW_POD_LATEST);
+	bool actions = !pod_error && (view == VIEW_POD_DOWNLOADS || view == VIEW_POD_EPISODES || view == VIEW_POD_LATEST);
 	lv_obj_set_hidden(pod_actions_button, !actions);
 	settingsrow_title_corner_slots(page_title, config, actions ? 1 : 0);
 	books_list = pod_list = NULL;
@@ -2015,8 +2018,6 @@ static void draw_podcasts(void) {
 	}
 	if (pod_page > 0) settingsrow_action(content, "audiobookshelf_previous_page", pod_page_cb, (void *)(intptr_t)(pod_page - 1));
 	if (more) settingsrow_action(content, "audiobookshelf_next_page", pod_page_cb, (void *)(intptr_t)(pod_page + 1));
-	if (view == VIEW_POD_DOWNLOADS && (count > 0 || pod_page > 0))
-		settingsrow_action(content, "abs_podcast_remove_finished", pod_remove_played_cb, NULL);
 }
 
 static bool back_guard(void) {
@@ -2790,7 +2791,6 @@ void audiobookshelfpage_init(gui_config_t *cfg) {
 		.user = NULL,
 	};
 	audiobookshelfdetail_init(cfg, &detail_actions);
-	// The detail screen submits its own job when loaded.
 	static const audiobookshelfdetail_refill_t detail_refill = {.request = detail_request_cb, .user = NULL};
 	audiobookshelfdetail_set_refill(&detail_refill);
 	audiobookshelf_screen = lv_obj_create(NULL);

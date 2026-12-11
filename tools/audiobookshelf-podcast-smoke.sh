@@ -703,12 +703,12 @@ PY
     click 250 200 1
     shot finished-not-in-queue
     grep_label finished-not-in-queue 'No downloads yet' || fail 'finished transfer remained in the podcast queue'
-    click 43 88 1
-    shot played-cleanup-action
-    cleanup_y=$(tesseract "$WORK/played-cleanup-action.png" stdout --psm 11 tsv 2>/dev/null |
-        awk -F '\t' '$12 == "played" {print int($8 + $10/2 - 50); exit}')
-    [[ -n $cleanup_y ]] || fail 'Downloads did not offer played cleanup'
-    click 250 "$cleanup_y" 1.1
+    click 43 88 1; click 430 88 .6
+    shot played-cleanup-menu
+    cleanup_y=$(tesseract "$WORK/played-cleanup-menu.png" stdout --psm 6 tsv 2>/dev/null |
+        awk -F '\t' '$12 == "played" && $7 > 220 {print int($8 + $10/2 - 50); exit}')
+    [[ -n $cleanup_y ]] || fail 'Downloads menu did not offer played cleanup'
+    click 300 "$cleanup_y" 1.1
     shot removal-confirmation
     wait_for 'bulk removal confirmation' grep -q 'CONFIRMDUMP ok ' "$WORK/removal.log"
     read -r confirm_x confirm_y < <(awk '/CONFIRMDUMP ok / {split($(NF-1),x,"="); split($NF,y,"="); print x[2],y[2]; exit}' "$WORK/removal.log")

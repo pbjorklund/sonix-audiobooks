@@ -2,6 +2,10 @@
 
 All entries here are specific to Sonix Audiobooks. The project also inherits ongoing work from [Sonix Player](https://github.com/Tartarus6/sonix-player); upstream changes are not repeated line-by-line here.
 
+## Sonix Audiobooks 1.3.1.29 (2026-12-11)
+
+- **Audiobookshelf Podcast Downloads:** Open the top-right menu and choose **Remove played downloads** to remove heard episodes from all shows on the device. Sonix asks for confirmation, keeps listening progress, and leaves unheard episodes on the card.
+
 ## Sonix Audiobooks 1.3.1.28 (2026-12-11)
 
 - **Podcast Downloads:** Opening the show list no longer checks every episode on the card. Opening an individual show still lists its downloaded episodes.
