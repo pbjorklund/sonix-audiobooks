@@ -1617,11 +1617,6 @@ static bool find_album_folder(const tidal_album_t *album, char *path, size_t siz
 	return album_folder(&hint, path, size, true);
 }
 
-bool tidalcache_has_album_folder(const tidal_album_t *album) {
-	char path[512];
-	return find_album_folder(album, path, sizeof(path));
-}
-
 static size_t track_stem(const tidal_track_t *track, char *out, size_t size) {
 	char performer[65], title[101], prefix[32] = "";
 	filename_component(track->artist[0] ? track->artist : track->album_artist, "Unknown Artist", performer, sizeof(performer));
@@ -1810,19 +1805,13 @@ bool tidalcache_reuse(const tidal_track_t *track) {
 	return write_tags(metadata, track, 0) && store_kept_path(track->id, relative, track->album_id);
 }
 
-typedef struct {
-	char stem[200], name[272];
-	size_t title_at;
-	int rank;
-	bool tied;
-} link_candidate_t;
-
-static void link_candidates(const tidal_album_t *album, const tidal_track_t *tracks, int count,
+// With no matches array, stop at the first audio file eligible for the folder badge.
+static bool link_candidates(const tidal_album_t *album, const tidal_track_t *tracks, int count,
 	link_candidate_t *matches, const char *folder, const char *disc_name, int disc, bool exact_edition) {
 	char dir_path[512];
-	if (snprintf(dir_path, sizeof(dir_path), "%s%s%s", folder, disc ? "/" : "", disc_name) >= (int)sizeof(dir_path)) return;
+	if (snprintf(dir_path, sizeof(dir_path), "%s%s%s", folder, disc ? "/" : "", disc_name) >= (int)sizeof(dir_path)) return false;
 	DIR *dir = opendir(dir_path);
-	if (!dir) return;
+	if (!dir) return false;
 	struct dirent *entry;
 	while ((entry = readdir(dir))) {
 		char path[512], edition[TIDAL_ID_MAX];
@@ -1830,13 +1819,14 @@ static void link_candidates(const tidal_album_t *album, const tidal_track_t *tra
 		if (snprintf(path, sizeof(path), "%s/%s", dir_path, entry->d_name) >= 500) continue;
 		int child_disc = disc ? 0 : linked_disc_folder(entry->d_name);
 		if (child_disc && lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
-			link_candidates(album, tracks, count, matches, folder, entry->d_name, child_disc, exact_edition);
+			if (link_candidates(album, tracks, count, matches, folder, entry->d_name, child_disc, exact_edition)) { closedir(dir); return true; }
 			continue;
 		}
 		const char *ext = strrchr(entry->d_name, '.');
 		if (!ext || (strcasecmp(ext, ".flac") && strcasecmp(ext, ".m4a") && strcasecmp(ext, ".mp3")) ||
 			lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || !have_file(path, NULL, 0) ||
 			(read_tag(path, "album_id", edition, sizeof(edition)) && strcmp(edition, album->id_text))) continue;
+		if (!matches) { closedir(dir); return true; }
 		long id = tidalcache_track_id(path);
 		size_t len = (size_t)(ext - entry->d_name);
 		song_metadata_t tags = {0};
@@ -1861,6 +1851,12 @@ static void link_candidates(const tidal_album_t *album, const tidal_track_t *tra
 		}
 	}
 	closedir(dir);
+	return false;
+}
+
+bool tidalcache_has_album_folder(const tidal_album_t *album) {
+	char path[512];
+	return find_album_folder(album, path, sizeof(path)) && link_candidates(album, NULL, 0, NULL, path, "", 0, false);
 }
 
 int tidalcache_link_album_tracks(const tidal_album_t *album, const tidal_track_t *tracks, int count) {

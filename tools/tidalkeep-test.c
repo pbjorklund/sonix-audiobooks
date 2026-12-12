@@ -490,8 +490,7 @@ int main(int argc, char **argv) {
 	return 0;
 }
 
-// --- link stubs: the tests replace the fetch, so the real network path is
-// --- never taken; these satisfy the symbols the linked modules reference.
+#include "tidal-link-import-test.inc"
 static void test_reuse(void) {
 	char artist[600], album[600], audio[700], found[512];
 	snprintf(artist, sizeof(artist), "%s/Music/Tidal/Example", root);
@@ -539,6 +538,7 @@ static void test_reuse(void) {
 	assert(rename(album, unlabelled) == 0);
 	assert(tidalcache_has_album_folder(&hint));
 	assert(tidalcache_link_album_tracks(&hint, &t, 1) == 0 && !tidalcache_reuse(&t));
+	test_imported_folder(unlabelled, hint, t);
 	assert(rename(unlabelled, album) == 0);
 	char typo[700], near[700];
 	snprintf(typo, sizeof(typo), "%s/01 - Example - Midnight Reflctions.flac", album);

@@ -36,7 +36,7 @@ Before downloading, you can now view a **Book Detail** page. This provides a ful
 ### Download Queue
 The download queue has no preset job limit and keeps its order across restarts. From the Queue screen, you can pause, resume, cancel, remove, or retry individual downloads. If the connection drops, the queue waits before retrying.
 
-Completed podcast transfers disappear from the Transfer queue. To free space, use **Remove played downloads** in podcast **Downloads**. After confirmation, it deletes local copies of episodes marked finished for the current account, across all shows. It keeps unfinished downloads, the episode in use, and listening progress.
+Completed podcast transfers disappear from the Transfer queue. To free space, open podcast **Downloads**. Choose **⋮ → Remove played downloads** beside a show to clean up that show, or use the menu at the top for all shows. After confirmation, Sonix deletes local copies of finished episodes for the current account. It keeps unfinished downloads, the episode in use, and listening progress.
 
 ### Server-Specific Downloads
 If a book is available on multiple configured servers, you can explicitly choose to "Download anyway from this server," allowing you to override the default profile for a specific book.
@@ -75,7 +75,11 @@ Open **Streaming → Audiobookshelf → Podcasts**, then choose a podcast librar
 
 Play uses the SD copy when one is available. Otherwise it reads the episode from Audiobookshelf over Wi-Fi. MP3 can start while the file arrives; a container that needs metadata at the end may take longer to prepare. This uses the Audiobookshelf profile, not a Podcast Index key. Server transcoding and subscription management are not supported.
 
-Open **Downloaded episodes** at the Audiobookshelf root to play without Wi-Fi, including after a reboot. The **Downloads** row opens the queue; clearing queue history does not delete completed audio. Use **Remove download** on the episode to remove its device copy. That action does not delete the episode from Audiobookshelf or reset your place.
+Open **Downloaded episodes** at the Audiobookshelf root to play without Wi-Fi, including after a reboot. The **Downloads** row opens the queue; clearing queue history does not delete completed audio.
+
+Finishing an episode on the R1 or another device takes it out of **To hear** but keeps the download. To skip a downloaded episode, choose **⋮ → Mark as heard**. Use **Mark as not heard** to put it back in **To hear**.
+
+Choose **⋮ → Delete download** and confirm to delete just the device copy. This keeps your place and the episode on Audiobookshelf. If someone deletes the episode from the server, Sonix can still remove its local copy on a later refresh.
 
 Progress and listening time are tied to the Audiobookshelf account and episode. Sonix retains offline updates and sends them after reconnect. If you replace the profile key, verify the account by opening the library online before using its downloads offline again.
 

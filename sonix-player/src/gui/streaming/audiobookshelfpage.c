@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "abslist.h"
+#include "abs_episode_row.h"
 #include "abs_book_home.h"
 #include "abs_nav_cache.h"
 #include "src/system/net/network_ready.h"
@@ -140,6 +141,8 @@ typedef struct {
 	bool finished_only, background, podcast_refresh, book_refresh;
 	bool pod_local_only;
 	bool pod_keep_playing;
+	unsigned removal_card;
+	char removal_owner[ABS_ID_MAX], removal_server[ABS_SERVER_MAX];
 	char next_episode_id[ABS_ID_MAX], next_title[ABS_NAME_MAX];
 	int podcast_filter, podcast_order;
 	unsigned podcast_download_states;
@@ -1188,12 +1191,7 @@ static void request_podcast_ex(job_kind_t kind, int page, const char *episode, b
 	snprintf(job.library_id, sizeof(job.library_id), "%s", library_id);
 	if (episode) snprintf(job.episode_id, sizeof(job.episode_id), "%s", episode);
 	if (pod_detail) snprintf(job.title, sizeof(job.title), "%s", pod_detail->title);
-	if (kind == JOB_POD_REMOVE || kind == JOB_POD_PLAY) {
-		device_state_t state;
-		device_state_get(&state);
-		if (kind != JOB_POD_REMOVE || !abs_episode_playback_local_in_use(state.current_file, job.path, sizeof(job.path)))
-			snprintf(job.path, sizeof(job.path), "%s", state.current_file);
-	}
+	if (kind == JOB_POD_PLAY) audio_get_current_file(job.path, sizeof(job.path));
 	abs_profiles_active(job.profile_id, sizeof(job.profile_id));
 	if (refresh) { job.podcast_refresh = true; run_loading(&job); return; }
 	pod_retry = job;
@@ -1254,10 +1252,29 @@ static void pod_enqueue_cb(lv_event_t *e) {
 	request_podcast(JOB_POD_ENQUEUE, pod_page, pod_detail->episode_id);
 }
 
+static job_t selected_download;
+static bool selected_finished;
+static int selected_index;
+static void pod_delete_confirmed(void *user) {
+	(void)user;
+	if (!busy && selected_download.generation == browse_generation) run_loading(&selected_download);
+}
+static void pod_confirm_delete(void *user) {
+	(void)user;
+	confirm_show("audiobookshelf_remove_episode_download", "podcast_delete_from_card", "delete", pod_delete_confirmed, NULL);
+}
+static void pod_select_download(const char *server, const char *owner, const char *show, const char *episode) {
+	selected_download = (job_t){.kind = JOB_POD_REMOVE, .pod_local_only = true, .generation = browse_generation,
+		.removal_card = abs_download_card_generation()};
+	abs_profiles_active(selected_download.profile_id, sizeof(selected_download.profile_id));
+	strcpy(selected_download.removal_server, server); strcpy(selected_download.removal_owner, owner);
+	strcpy(selected_download.id, show); strcpy(selected_download.episode_id, episode);
+}
 static void pod_remove_cb(lv_event_t *e) {
 	(void)e;
 	if (busy || !pod_detail || !pod_local_path[0]) return;
-	request_podcast(JOB_POD_REMOVE, pod_page, pod_detail->episode_id);
+	pod_select_download(pod_identity.server, pod_identity.owner, pod_identity.show, pod_identity.episode);
+	pod_confirm_delete(NULL);
 }
 
 static void pod_play_cb(lv_event_t *e) {
@@ -1294,6 +1311,10 @@ static void pod_play_next_cb(lv_event_t *e) {
 }
 
 static void pod_progress_changed(const abs_episode_manifest_t *id, bool played) {
+	pthread_mutex_lock(&job_lock);
+	abs_nav_cache_clear();
+	if (!busy) { browse_generation++; have_pending = false; http_op_cancel(&pod_show_op); }
+	pthread_mutex_unlock(&job_lock);
 	bool detail_changed = false, row_changed = false, finished_changed = false;
 	if (pod_detail && !strcmp(id->server, pod_identity.server) && !strcmp(id->owner, pod_identity.owner) &&
 		!strcmp(id->show, pod_identity.show) && !strcmp(id->episode, pod_identity.episode)) {
@@ -1328,7 +1349,6 @@ static void pod_progress_changed(const abs_episode_manifest_t *id, bool played) 
 }
 
 void audiobookshelfpage_episode_finished(const abs_episode_manifest_t *id) {
-	abs_episode_cleanup_played(id);
 	pod_progress_changed(id, true);
 }
 
@@ -1337,8 +1357,7 @@ static void pod_mark_cb(lv_event_t *e) {
 	if (busy || !pod_identity.owner[0]) return;
 	bool played = !pod_played;
 	if (!abs_episode_mark(&pod_identity, played)) gui_notify_popup("audiobookshelf_request_failed");
-	else if (played) audiobookshelfpage_episode_finished(&pod_identity);
-	else pod_progress_changed(&pod_identity, false);
+	else pod_progress_changed(&pod_identity, played);
 }
 
 static void pod_retry_cb(lv_event_t *e) {
@@ -1373,7 +1392,7 @@ static void pod_page_cb(lv_event_t *e) {
 }
 
 static int pod_project_rows(void) {
-	unsigned states = view == VIEW_POD_EPISODES ? pod_show_states : ABS_EP_ALL;
+	unsigned states = view == VIEW_POD_EPISODES ? pod_show_states : view == VIEW_POD_LOCAL_SHOW ? pod_download_states : ABS_EP_ALL;
 	if (view == VIEW_POD_LATEST) states = pod_latest_filter == 2 ? ABS_EP_FINISHED : ABS_EP_UNPLAYED | ABS_EP_STARTED;
 	int skip = view == VIEW_POD_EPISODES ? pod_page * ABS_PAGE_LIMIT : 0;
 	bool reverse = view == VIEW_POD_EPISODES && (pod_episode_sort == ABS_EPISODE_TITLE ? pod_episode_desc : !pod_episode_desc);
@@ -1420,10 +1439,32 @@ static void pod_home_refresh_cb(lv_event_t *e) {
 
 static bool pod_has_download(const abs_episode_row_t *episode);
 
+static void pod_row_click(void *user, int index, lv_obj_t *row);
+static void pod_selected_action(void *details) {
+	const job_t *job = &selected_download;
+	const abs_episode_row_t *ep = pod_row_at(selected_index);
+	if (busy || !ep || job->generation != browse_generation || job->removal_card != abs_download_card_generation() ||
+		strcmp(ep->show_id, job->id) || strcmp(ep->episode_id, job->episode_id) ||
+		strcmp(job->removal_owner, pod_list_owner) || strcmp(job->removal_server, pod_list_server)) return;
+	if (details) { pod_row_click(NULL, selected_index, NULL); return; }
+	char path[SONIX_LINKED_PATH_MAX];
+	abs_episode_manifest_t id;
+	if (!abs_episode_download_path(pod_list_server, pod_list_owner, job->id, job->episode_id, &id, path, sizeof(path)) ||
+		!abs_episode_mark(&id, !selected_finished)) gui_notify_popup("audiobookshelf_request_failed");
+	else pod_progress_changed(&id, !selected_finished);
+}
+
 static void pod_row_download(void *user, int index, lv_obj_t *button) {
-	(void)user; (void)button;
+	(void)user;
 	const abs_episode_row_t *ep = pod_row_at(index);
-	if (busy || !ep || pod_has_download(ep) || !wifi_connected()) return;
+	if (busy || !ep) return;
+	if (ep->downloaded) {
+		pod_select_download(pod_list_server, pod_list_owner, ep->show_id, ep->episode_id);
+		selected_finished = ep->finished; selected_index = index;
+		abs_episode_menu(button, ep->finished, pod_selected_action, pod_confirm_delete);
+		return;
+	}
+	if (!wifi_connected() || pod_has_download(ep)) return;
 	job_t job = {.kind = JOB_POD_ENQUEUE, .page = pod_page};
 	snprintf(job.id, sizeof(job.id), "%s", ep->show_id);
 	snprintf(job.episode_id, sizeof(job.episode_id), "%s", ep->episode_id);
@@ -1481,28 +1522,8 @@ static void pod_row_bind(void *user, int index, char *title, size_t title_size,
 		return;
 	}
 	snprintf(title, title_size, "%s", ep->title[0] ? ep->title : ep->episode_id);
-	char date[24] = "";
-	if (ep->published_ms > 0) {
-		time_t timestamp = (time_t)(ep->published_ms / 1000);
-		struct tm tm;
-		if ((long long)timestamp == ep->published_ms / 1000 && gmtime_r(&timestamp, &tm))
-			strftime(date, sizeof(date), "%Y-%m-%d", &tm);
-	}
-	char time[24] = "";
-	if (ep->duration > 0 && ep->duration < 86400. * 30) {
-		long seconds = (long)ep->duration;
-		snprintf(time, sizeof(time), "%ld:%02ld", seconds / 60, seconds % 60);
-	}
-	bool show_episode = view == VIEW_POD_EPISODES || view == VIEW_POD_LOCAL_SHOW;
-	const char *progress = ep->finished ? tr(show_episode ? "audiobook_finished" : "podcast_filter_heard")
-		: ep->in_progress ? tr(show_episode ? "abs_podcast_started" : "podcast_continue_listening") : "";
 	ep->downloaded = pod_has_download(ep);
-	const char *local = ep->downloaded ? tr("abs_queue_done") : "";
-	char size[24] = "";
-	if (ep->disk_bytes && view == VIEW_POD_LOCAL_SHOW) storage_size_format(ep->disk_bytes, size, sizeof(size));
-	snprintf(subtitle, subtitle_size, "%s%s%s%s%s%s%s%s%s", size, size[0] ? " · " : "", local,
-		local[0] && (date[0] || time[0] || progress[0]) ? "  " : "", date,
-		date[0] && time[0] ? "  " : "", time, (date[0] || time[0]) && progress[0] ? "  " : "", progress);
+	abs_episode_subtitle(ep, view != VIEW_POD_LATEST, view == VIEW_POD_LOCAL_SHOW, subtitle, subtitle_size);
 }
 
 static void pod_row_click(void *user, int index, lv_obj_t *row) {
@@ -1537,19 +1558,6 @@ static void pod_row_click(void *user, int index, lv_obj_t *row) {
 	pod_episode_scroll = lv_obj_get_scroll_y(content);
 	view = VIEW_POD_DETAIL;
 	request_podcast(JOB_POD_DETAIL, pod_page, episode->episode_id);
-}
-
-static const char *pod_download_label(abs_download_state_t state) {
-	switch (state) {
-	case ABS_DL_QUEUED: return "abs_queue_queued";
-	case ABS_DL_FETCHING: return "abs_queue_fetching";
-	case ABS_DL_DOWNLOADING: return "abs_queue_downloading";
-	case ABS_DL_FINALIZING: return "abs_queue_finalizing";
-	case ABS_DL_PAUSING: return "abs_queue_stopping";
-	case ABS_DL_PAUSED: return "abs_queue_paused";
-	case ABS_DL_WAITING_NETWORK: return "abs_queue_waiting_network";
-	default: return NULL;
-	}
 }
 
 static void pod_art_reset(int i) {
@@ -1594,7 +1602,7 @@ static void pod_art_bind(const abs_episode_row_t *ep, int i, lv_obj_t *image) {
 	if (!ep || pod_art[i].pixels.pixels) return;
 	if (!pod_art[i].requested) {
 		char path[ABS_COVER_PATH_MAX], audio[SONIX_LINKED_PATH_MAX];
-		if ((view == VIEW_POD_LOCAL_SHOW && abs_episode_download_path(pod_list_server, pod_list_owner, show,
+		if (((view == VIEW_POD_LOCAL_SHOW || view == VIEW_POD_DOWNLOADS) && abs_episode_download_path(pod_list_server, pod_list_owner, show,
 			ep->episode_id, NULL, audio, sizeof(audio)) && abs_episode_local_cover(audio, path, sizeof(path))) ||
 			abs_cover_cached_shelf(pod_list_server, show, path, sizeof(path)) ||
 			abs_cover_cached(pod_list_server, show, path, sizeof(path))) {
@@ -1639,11 +1647,7 @@ static void pod_remove_plan(void *user) {
 	pod_request_removal(pod_remove_show, (bool)(intptr_t)user);
 }
 
-static void pod_remove_played(void *user) {
-	(void)user;
-	pod_request_removal(NULL, true);
-}
-
+static void pod_remove_played(void *user) { (void)user; pod_request_removal(NULL, true); }
 static void book_refresh(void *user) {
 	(void)user;
 	if (busy || (view != VIEW_HOME && view != VIEW_ITEMS)) return;
@@ -1707,19 +1711,7 @@ static void pod_row_decorate(void *user, int index, int slot, lv_obj_t *image, l
 		lv_obj_set_clickable(action, true);
 		return;
 	}
-	long long done, total;
-	abs_download_state_t state = abs_download_episode_status(pod_list_server, pod_list_owner, ep->show_id, ep->episode_id, &done, &total);
-	bool saved = ep->downloaded; // Checked by the row binder immediately before decoration.
-	const char *status = pod_download_label(state);
-	int progress = saved ? DOWNLOAD_PROGRESS_HIDDEN : state == ABS_DL_DOWNLOADING ? download_progress_percent(done, total) :
-		state == ABS_DL_FINALIZING ? 99 : state == ABS_DL_FETCHING ? DOWNLOAD_PROGRESS_UNKNOWN : DOWNLOAD_PROGRESS_HIDDEN;
-	if (!ring && progress != DOWNLOAD_PROGRESS_HIDDEN) lv_obj_center(ring = download_progress_create(action, 28));
-	download_progress_set(ring, progress);
-	lv_obj_t *icon = lv_obj_get_child(action, 0);
-	lv_obj_set_hidden(icon, progress != DOWNLOAD_PROGRESS_HIDDEN);
-	if (progress == DOWNLOAD_PROGRESS_HIDDEN) lv_image_set_src(icon, saved ? &icon_check_small : status ? &icon_list_queue : &icon_download);
-	lv_obj_set_hidden(action, !saved && !status && !wifi_connected());
-	lv_obj_set_clickable(action, !saved && !status && pod_list_owner[0]);
+	abs_episode_action(ep, pod_list_server, pod_list_owner, action, ring);
 }
 
 static abs_download_state_t pod_current_download(long long *done, long long *total) {
@@ -2158,6 +2150,7 @@ static void job_done_async(void *user) {
 			}
 			return;
 		}
+		if (done.kind == JOB_POD_REMOVE && !done.ok) { gui_notify_popup("audiobookshelf_request_failed"); return; }
 		if (done.kind == JOB_POD_ENQUEUE && view != VIEW_POD_DETAIL) {
 			if (done.ok) downloads_badge_dirty = true;
 			else gui_notify_popup("audiobookshelf_request_failed");
@@ -2182,7 +2175,7 @@ static void job_done_async(void *user) {
 				downloads_badge_dirty = true;
 			} else if (done.kind == JOB_POD_REMOVE) {
 				pod_local_path[0] = '\0';
-				if (pod_detail_from == VIEW_POD_LOCAL_SHOW && lv_screen_active() == audiobookshelf_screen) {
+				if ((view == VIEW_POD_LOCAL_SHOW || (view == VIEW_POD_DETAIL && pod_detail_from == VIEW_POD_LOCAL_SHOW)) && lv_screen_active() == audiobookshelf_screen) {
 					free(pod_detail); pod_detail = NULL;
 					view = VIEW_POD_LOCAL_SHOW;
 					request_podcast(JOB_POD_LOCAL_SHOW, 0, NULL);
@@ -2433,7 +2426,13 @@ static void *worker_main(void *user) {
 						.title = job.title[0] ? job.title : job.episode_id, .remote_progress = -1};
 					if (abs_download_enqueue_episode(&req, NULL, NULL, done.error, sizeof(done.error))) count = 1;
 				} else if (current && owner[0] && job.kind == JOB_POD_REMOVE) {
-					if (abs_episode_download_remove(auth.server, owner, job.id, job.episode_id, job.path)) count = 1;
+					device_state_t state;
+					device_state_get(&state);
+					if (!abs_episode_playback_local_in_use(state.current_file, job.path, sizeof(job.path)))
+						snprintf(job.path, sizeof(job.path), "%s", state.current_file);
+					if (!strcmp(auth.server, job.removal_server) && !strcmp(owner, job.removal_owner) && job.removal_card &&
+						job.removal_card == abs_download_card_generation() && !http_op_cancelled(&pod_show_op) &&
+						abs_episode_download_remove(auth.server, owner, job.id, job.episode_id, job.path)) count = 1;
 				} else if (current && owner[0] && job.kind == JOB_POD_PLAY) {
 					abs_episode_manifest_t *id = &done.pod_identity;
 					if (abs_episode_download_path(auth.server, owner, job.id, job.episode_id,

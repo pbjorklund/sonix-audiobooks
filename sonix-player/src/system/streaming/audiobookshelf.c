@@ -3,7 +3,6 @@
 #include "abs_profiles.h"
 #include "abs_sync.h"
 #include "abs_show_reader.h"
-#include "abs_episode_cleanup.h"
 #include "abs_episode_playback.h"
 #include "abs_cover.h"
 #include <fcntl.h>
@@ -1562,10 +1561,10 @@ bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *
 				if (!abs_json_segment(&doc, at, "episodeId", episode) ||
 					!abs_json_segment(&doc, at, "libraryItemId", show)) continue;
 				bool finished = json_obj_bool(&doc, at, "isFinished", false);
-				if (generation && finished) abs_episode_cleanup_synced(auth->server, owner, show, episode,
+				double seconds = json_double(&doc, json_get(&doc, at, "currentTime"), 0);
+				if (generation) abs_episode_sync_download(auth->server, owner, show, episode, finished, seconds,
 					json_obj_llong(&doc, at, "lastUpdate", 0), generation, op);
 				if (!count) continue;
-				double seconds = json_double(&doc, json_get(&doc, at, "currentTime"), 0);
 				if (index.rows) {
 					if (!strcmp(rows[0].show_id, show)) apply_episode_state(episode, seconds, finished, false, &index);
 				} else for (int i = 0; i < count; i++) {

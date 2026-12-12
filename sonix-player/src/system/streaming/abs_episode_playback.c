@@ -151,6 +151,27 @@ bool abs_episode_playback_note(const char *path, double seconds, double duration
 	return true;
 }
 
+// A remote progress update changes the checkpoint, never the download.
+bool abs_episode_sync_download(const char *server, const char *owner, const char *show, const char *episode,
+	bool finished, double seconds,
+	long long updated_ms, unsigned card, http_op_t *op) {
+	if (updated_ms <= 0 || !card || card != abs_download_card_generation() || http_op_cancelled(op)) return false;
+	abs_episode_manifest_t id;
+	char audio[SONIX_LINKED_PATH_MAX];
+	if (!abs_episode_download_path(server, owner, show, episode, &id, audio, sizeof(audio)) ||
+		abs_episode_playback_active(&id)) return false;
+	abs_episode_checkpoint_t base = {.identity = id};
+	unsigned epoch;
+	if (audiobookdb_episode_get(&id, &base, &epoch) && (base.dirty || base.updated_ms >= updated_ms)) return false;
+	abs_episode_checkpoint_t next = base;
+	next.duration = id.duration;
+	next.seconds = finished ? id.duration : seconds;
+	next.finished = finished;
+	next.updated_ms = updated_ms;
+	return !http_op_cancelled(op) && card == abs_download_card_generation() && !abs_episode_playback_active(&id) &&
+		audiobookdb_episode_apply(epoch, &base, &next);
+}
+
 bool abs_episode_mark(const abs_episode_manifest_t *id, bool played) {
 	unsigned epoch = audiobookdb_history_generation();
 	abs_episode_checkpoint_t value = {.identity = *id, .seconds = played ? id->duration : 0,

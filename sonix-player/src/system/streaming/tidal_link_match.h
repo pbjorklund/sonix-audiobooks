@@ -8,6 +8,13 @@
 #include "tidal.h"
 #include "src/system/library/metadata.h"
 
+typedef struct {
+	char stem[200], name[272];
+	size_t title_at;
+	int rank;
+	bool tied;
+} link_candidate_t;
+
 static size_t without_live_suffix(const char *title, size_t len) {
 	const char suffix[] = " (Live)";
 	size_t n = sizeof(suffix) - 1;
@@ -45,6 +52,11 @@ static int track_match_rank(const tidal_track_t *track, const char *stem, size_t
 	if (existing_id) return existing_id == track->id ? 5 : 0;
 	size_t len = strlen(stem);
 	if (len == name_len && !strncasecmp(stem, name, len)) return 4;
+	// Imported albums can use "01. Artist - Title". Only the separator may differ.
+	size_t number = strspn(stem, "0123456789-");
+	if (number && len == name_len + 1 && len > number + 3 && !strncmp(stem + number, " - ", 3) &&
+		!memcmp(stem, name, number) && !memcmp(name + number, ". ", 2) &&
+		!strncasecmp(stem + number + 3, name + number + 2, len - number - 3)) return 4;
 	if (!exact_edition || len <= title_at || name_len <= title_at || strncasecmp(stem, name, title_at)) return 0;
 	stem += title_at;
 	name += title_at;
