@@ -73,6 +73,7 @@ typedef struct {
 	bool tap_wake;			   // the touch controller can wake the screen (power.h)
 	bool one_flank;			   // every button on the right flank (remap.c)
 	bool media_keys_swapped;   // KEY_NEXTSONG is the upper skip key, not next (system.c)
+	bool podcast_forward_seek; // the physical forward button seeks within podcasts
 } sysinfo_model_t;
 
 // The entry for the name in the file, or NULL when the file says nothing or
@@ -107,6 +108,7 @@ typedef struct {
 
 // false when there is no card or it cannot be queried.
 bool sysinfo_sd_usage(sysinfo_storage_t *out);
+bool sysinfo_sd_space_low(const sysinfo_storage_t *usage);
 
 // "12.3 GB", "512 MB", "48 KB". Decimal point rather than comma: it is the same
 // string in all five languages and does not pass through tr().

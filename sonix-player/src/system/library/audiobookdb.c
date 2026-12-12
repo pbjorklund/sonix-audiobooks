@@ -22,6 +22,7 @@
 
 #include "src/system/core/utils.h"
 #include "src/system/db/sqlite3.h"
+#include "src/system/streaming/abs_history.h"
 #include "src/system/library/library.h" // library_collate_listorder: the shared ordering
 
 #define SCAN_MAX_DEPTH 12
@@ -788,6 +789,95 @@ bool audiobookdb_abs_get(const char *book, audiobookdb_abs_checkpoint_t *out) {
 	}
 	pthread_mutex_unlock(&db_lock);
 	return found;
+}
+
+unsigned audiobookdb_history_generation(void) {
+	return __atomic_load_n(&card_epoch, __ATOMIC_ACQUIRE);
+}
+
+bool audiobookdb_episode_get(const abs_episode_manifest_t *id, abs_episode_checkpoint_t *out, unsigned *generation) {
+	pthread_mutex_lock(&db_lock);
+	if (generation) *generation = audiobookdb_history_generation();
+	bool ok = abs_episode_progress_get(db, id, out); // A card without a progress table has no checkpoints.
+	pthread_mutex_unlock(&db_lock);
+	return ok;
+}
+
+void audiobookdb_episode_states(const char *server, const char *owner, const char *show,
+		void (*visit)(const char *, double, bool, bool, void *), void *user) {
+	pthread_mutex_lock(&db_lock);
+	sqlite3_stmt *query = NULL;
+	if (db && sqlite3_prepare_v2(db, "SELECT episode,seconds,finished,dirty FROM ABS_EPISODE_PROGRESS "
+		"WHERE server=? AND owner=? AND show=?", -1, &query, NULL) == SQLITE_OK) {
+		sqlite3_bind_text(query, 1, server, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(query, 2, owner, -1, SQLITE_TRANSIENT);
+		sqlite3_bind_text(query, 3, show, -1, SQLITE_TRANSIENT);
+		while (sqlite3_step(query) == SQLITE_ROW) {
+			visit((const char *)sqlite3_column_text(query, 0), sqlite3_column_double(query, 1),
+				sqlite3_column_int(query, 2) != 0, sqlite3_column_int(query, 3) != 0, user);
+		}
+	}
+	sqlite3_finalize(query);
+	pthread_mutex_unlock(&db_lock);
+}
+
+bool audiobookdb_episode_save(unsigned generation, const abs_episode_checkpoint_t *value) {
+	pthread_mutex_lock(&db_lock);
+	bool ok = generation == audiobookdb_history_generation() && abs_episode_progress_schema(db) &&
+		abs_episode_progress_save(db, value);
+	pthread_mutex_unlock(&db_lock);
+	return ok;
+}
+
+bool audiobookdb_episode_apply(unsigned generation, const abs_episode_checkpoint_t *base, const abs_episode_checkpoint_t *value) {
+	pthread_mutex_lock(&db_lock);
+	bool ok = generation == audiobookdb_history_generation() && abs_episode_progress_schema(db) &&
+		abs_episode_progress_apply(db, base, value);
+	pthread_mutex_unlock(&db_lock);
+	return ok;
+}
+
+bool audiobookdb_episode_next(const char *server, const char *owner, long long before, abs_episode_checkpoint_t *out) {
+	pthread_mutex_lock(&db_lock);
+	bool ok = abs_episode_progress_schema(db) && abs_episode_progress_next(db, server, owner, before, out);
+	pthread_mutex_unlock(&db_lock);
+	return ok;
+}
+
+bool audiobookdb_episode_attempt(unsigned generation, const abs_episode_checkpoint_t *base, long long now) {
+	pthread_mutex_lock(&db_lock);
+	bool ok = generation == audiobookdb_history_generation() && abs_episode_progress_attempt(db, base, now);
+	pthread_mutex_unlock(&db_lock);
+	return ok;
+}
+
+bool audiobookdb_history_enqueue(unsigned generation, const abs_history_session_t *s) {
+	pthread_mutex_lock(&db_lock);
+	bool ok = generation == audiobookdb_history_generation() && abs_history_schema(db) && abs_history_enqueue(db, s);
+	pthread_mutex_unlock(&db_lock);
+	return ok;
+}
+
+bool audiobookdb_history_next(const char *scope, abs_history_session_t *s, unsigned *generation) {
+	pthread_mutex_lock(&db_lock);
+	*generation = audiobookdb_history_generation();
+	bool ok = abs_history_schema(db) && abs_history_next(db, scope, s);
+	pthread_mutex_unlock(&db_lock);
+	return ok;
+}
+
+bool audiobookdb_history_set_wire(unsigned generation, const char *scope, const char *id, long long wire) {
+	pthread_mutex_lock(&db_lock);
+	bool ok = generation == audiobookdb_history_generation() && abs_history_set_wire(db, scope, id, wire);
+	pthread_mutex_unlock(&db_lock);
+	return ok;
+}
+
+bool audiobookdb_history_ack(unsigned generation, const char *scope, const char *id) {
+	pthread_mutex_lock(&db_lock);
+	bool ok = generation == audiobookdb_history_generation() && abs_history_ack(db, scope, id);
+	pthread_mutex_unlock(&db_lock);
+	return ok;
 }
 
 bool audiobookdb_abs_next(const char *server, audiobookdb_abs_checkpoint_t *out) {

@@ -8,8 +8,11 @@
 // The download queue's media surface (§8.2/§8.5) is declared against the
 // queue's types: the ops receive jobs, file rows and plans, never tokens.
 #include "abs_download.h"
+#include "abs_profiles.h"
+#include "abs_progress_page.h"
 
 #define ABS_ID_MAX 96
+#define ABS_HOME_PER_SHELF 4
 #define ABS_NAME_MAX 256
 #define ABS_URL_MAX 1024
 #define ABS_PAGE_LIMIT 40
@@ -53,6 +56,7 @@ typedef enum {
 	ABS_FILTER_SERIES, // value: series object id
 	ABS_FILTER_GENRE,  // value: the genre string itself (never an id, §10.1)
 	ABS_FILTER_TAG,    // value: the tag string itself (never an id, §10.1)
+	ABS_FILTER_PROGRESS, // value: audio-in-progress
 } abs_browse_filter_t;
 
 // Bounded browse query (§10.3): fixed-size fields, no allocation; pass by
@@ -89,6 +93,7 @@ typedef struct {
 	double progress;
 	bool finished;
 	int tracks;
+	int unheard; // podcast only; -1 when account progress is unavailable
 } audiobookshelf_item_t;
 
 typedef struct {
@@ -104,6 +109,49 @@ typedef struct {
 	// check; this is what recovery compares a pre-existing file against.
 	long long size;
 } audiobookshelf_track_t;
+
+typedef struct {
+	char show_id[ABS_ID_MAX];
+	char episode_id[ABS_ID_MAX];
+	char file_id[ABS_ID_MAX];
+	long long file_updated_ms;
+	long long published_ms;
+	char title[ABS_NAME_MAX];
+	char description[8192];
+	audiobookshelf_track_t track;
+	int chapter_count;
+	struct { double start; char title[96]; } chapters[128];
+} abs_episode_t;
+
+bool audiobookshelf_episode(const abs_auth_snapshot_t *auth, const char *show_id,
+	const char *episode_id, abs_episode_t *out, http_op_t *op);
+
+typedef struct {
+	char show_id[ABS_ID_MAX];
+	char episode_id[ABS_ID_MAX];
+	char title[ABS_NAME_MAX];
+	long long published_ms, added_ms;
+	double duration;
+	bool downloaded, finished, in_progress;
+	uint64_t disk_bytes;
+} abs_episode_row_t;
+// Returns whether a verified server progress snapshot was applied. Local badges may still be set on false.
+bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *owner,
+	abs_episode_row_t *rows, int count, http_op_t *op, const abs_progress_page_t *progress, unsigned generation);
+
+int audiobookshelf_podcast_shows(const abs_auth_snapshot_t *auth, const char *library,
+	const char *search, int page, int order, audiobookshelf_item_t *out, int cap, bool *more, http_op_t *op);
+void audiobookshelf_episode_show_title(const abs_auth_snapshot_t *auth, const char *show, http_op_t *op,
+	char title[ABS_NAME_MAX]);
+void audiobookshelf_podcast_unheard(const abs_progress_page_t *progress, const char *owner,
+	audiobookshelf_item_t *shows, int count);
+int audiobookshelf_recent_heard(const abs_auth_snapshot_t *auth, const abs_progress_page_t *snapshot, const char *owner,
+	const char *library, int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op);
+int audiobookshelf_latest_episodes(const abs_auth_snapshot_t *auth, const char *library,
+	int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op);
+// Caller owns *out, including for an empty valid show. A negative count is an error.
+int audiobookshelf_show_episodes(const abs_auth_snapshot_t *auth, const char *show,
+	http_op_t *op, abs_episode_row_t **out, int *status_out);
 
 typedef struct {
 	audiobookshelf_item_t item;
@@ -209,6 +257,9 @@ void audiobookshelf_clear_credentials(void);
 
 // All network calls block and belong on a worker thread.
 int audiobookshelf_libraries(audiobookshelf_library_t *out, int max);
+// Two bounded shelves from the same authenticated library request.
+bool audiobookshelf_home(const abs_auth_snapshot_t *auth, const char *library,
+		audiobookshelf_item_t items[2][ABS_HOME_PER_SHELF], int counts[2]);
 int audiobookshelf_items(const char *library_id, int page, audiobookshelf_item_t *out, int max, int *total_out);
 
 // ---------------------------------------------------------------------------
@@ -321,7 +372,7 @@ bool audiobookshelf_download(const audiobookshelf_book_t *book, const char *sd_r
 // a FINALIZING job adopted after a crash reconciles from the card instead —
 // a valid manifest completes offline, an incomplete one retries finalization
 // only. The acknowledgement reset (§8.2 step 8) resets book sync state
-// (audiobookdb_abs_reset); episodes are the podcast wave's refusal.
+// (audiobookdb_abs_reset); episodes keep their canonical checkpoint.
 // ---------------------------------------------------------------------------
 const abs_download_ops_t *audiobookshelf_queue_media_ops(void);
 
@@ -393,6 +444,8 @@ typedef enum {
 
 // Cached snapshot only: no file/database/network I/O on the UI thread.
 audiobookshelf_sync_status_t audiobookshelf_sync_status(const char *file);
+// Best-effort pull for a linked local book before opening its decoder. Blocks.
+void audiobookshelf_book_refresh_position(const char *book, const char *file);
 // Notification only; never enables Wi-Fi or waits for an upload.
 void audiobookshelf_network_changed(void);
 

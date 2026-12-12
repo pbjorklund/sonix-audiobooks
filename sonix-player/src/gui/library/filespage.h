@@ -24,5 +24,7 @@ void filespage_init(gui_config_t *cfg);
 // the listing is read when the page is entered, so a card that changed under
 // the player shows up without a restart.
 void filespage_open(void);
+// Opens a directory inside the card root; returns false if it is unavailable.
+bool filespage_open_subfolder(const char *relative);
 
 #endif /* FILESPAGE_H */

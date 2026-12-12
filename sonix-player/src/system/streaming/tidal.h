@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 // Tidal.
 //
@@ -99,14 +100,18 @@ typedef struct {
 	char title[TIDAL_TITLE_MAX];
 	char artist[TIDAL_NAME_MAX];
 	char album[TIDAL_TITLE_MAX];
+	char album_artist[TIDAL_NAME_MAX];
 	// Text rather than a number, for the same reason as Qobuz: both pages then
 	// pass the album identifier to the same functions.
 	char album_id[TIDAL_ID_MAX];
 	char cover[TIDAL_URL_MAX]; // already built, see tidal_cover_url()
 	int duration;			   // seconds
 	int track_number;
+	int disc_number;
+	int release_year;
 	bool hires;
 	bool streamable; // false = present but not playable on this subscription
+	uint64_t disk_bytes;
 	int bit_depth;
 	int sample_rate; // Hz
 } tidal_track_t;
@@ -120,7 +125,16 @@ typedef struct {
 	char released[16]; // year only: that is all a row shows
 	int track_count;
 	bool hires;
+	bool saved_on_account;
+	bool local_folder;
+	uint64_t disk_bytes;
 } tidal_album_t;
+
+int tidal_saved_album_page(tidal_album_t *out, int max, char cursor[512]);
+int tidal_saved_albums(tidal_album_t *out, int max);
+// Visit album IDs from every Saved for later page, without the display limit.
+bool tidal_saved_album_visit(bool (*visit)(const char *, void *), void *user);
+bool tidal_saved_album_set(const char *id, bool saved);
 
 typedef struct {
 	long id;
@@ -153,6 +167,7 @@ void tidal_init(void);
 bool tidal_configured(void);
 
 bool tidal_logged_in(void);
+void tidal_collection_scope(char *out, size_t size);
 const char *tidal_display_name(void); // empty when not logged in
 
 // Forgets the tokens, both here and in the configuration.
@@ -201,6 +216,7 @@ int tidal_search_artists(const char *query, int offset, tidal_artist_t *out, int
 // does not fit in one response, and neither does a prolific artist. `offset`
 // says which entry to start from, as for searches.
 int tidal_album_tracks(const char *album_id, int offset, tidal_track_t *out, int max);
+int tidal_album_tracks_known(const tidal_album_t *album, int offset, tidal_track_t *out, int max);
 int tidal_artist_albums(long artist_id, int offset, tidal_album_t *out, int max);
 int tidal_playlist_tracks(const char *playlist_id, int offset, tidal_track_t *out, int max);
 
@@ -251,6 +267,7 @@ typedef struct {
 // five hundred characters each). The caller allocates it, and it must not go on
 // the stack of a small thread.
 bool tidal_track_stream(long track_id, tidal_stream_t *out);
+bool tidal_track_stream_quality(long track_id, int requested_quality, tidal_stream_t *out);
 
 // The URL of a DASH segment: `media_template` with $Number$ substituted. False
 // when it does not fit.

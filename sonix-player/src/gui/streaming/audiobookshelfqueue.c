@@ -1,4 +1,6 @@
 #include "audiobookshelfqueue.h"
+#include "src/gui/shell/confirm.h"
+#include "src/system/core/storage_size.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -7,6 +9,8 @@
 
 #include "abslist.h"
 #include "src/gui/fonts/fonts.h"
+#include "src/gui/library/filespage.h"
+#include "src/gui/shell/download_progress.h"
 #include "src/gui/shell/popover.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/switcher.h"
@@ -49,6 +53,7 @@ typedef enum {
 	QUEUE_ACT_CANCEL,
 	QUEUE_ACT_REMOVE,
 	QUEUE_ACT_RETRY,
+	QUEUE_ACT_NEXT,
 	QUEUE_ACT_COUNT
 } queue_action_t;
 
@@ -58,6 +63,7 @@ static const char *const action_keys[QUEUE_ACT_COUNT] = {
 	[QUEUE_ACT_CANCEL] = "audiobookshelf_queue_cancel",
 	[QUEUE_ACT_REMOVE] = "audiobookshelf_queue_remove",
 	[QUEUE_ACT_RETRY] = "audiobookshelf_queue_retry",
+	[QUEUE_ACT_NEXT] = "queue_add_next",
 };
 
 static const char *const state_keys[ABS_DL_STATE_COUNT] = {
@@ -73,9 +79,7 @@ static const char *const state_keys[ABS_DL_STATE_COUNT] = {
 	[ABS_DL_CANCELLED] = "abs_queue_cancelled",
 };
 
-// Per-row menu. PAUSING and FINALIZING are worker-owned transitional states
-// with no permitted action (§8.1); every other state offers at most two.
-#define QUEUE_ROW_ACTIONS_MAX 2
+#define QUEUE_ROW_ACTIONS_MAX 3
 
 // Popover action closures. One popover exists at a time, so a small static
 // pool carries the job id + action from the menu build to the invocation —
@@ -86,38 +90,17 @@ typedef struct {
 } queue_action_cell_t;
 #define QUEUE_ACTION_CELLS QUEUE_ROW_ACTIONS_MAX
 
-static lv_obj_t *queue_screen;
+static lv_obj_t *queue_screen, *book_files_row;
+static bool podcasts_only;
 static lv_obj_t *content;
 static abs_list_t *list;
 static lv_obj_t *clear_row;
 static lv_obj_t *storage_note;
 static lv_timer_t *poll_timer;
 
-// The screen-lifetime snapshot: one heap copy the poll refreshes in place.
-// Alive only while the screen is loaded (§8.6 line 605: the UI owns snapshot
-// memory, so it is not held while the user is elsewhere). Design note in
-// .specs/forge-m3-gui-report.md: the engine's snapshot struct is fixed at
-// 16 whole jobs (37.5 KiB); the line's <24 KiB target assumes paged rows, and
-// the engine exposes no paging surface in 0.6.0 — bounded one-copy reuse, not
-// per-tick copies, is the posture this wave takes.
+// The poll keeps a reusable snapshot only while the screen is loaded.
 static abs_download_snapshot_t *snap;
-
-// What the rows were last painted from; the coalescing test between polls.
-typedef struct {
-	unsigned generation;
-	int count;
-	bool storage_paused;
-	struct {
-		long long id;
-		unsigned generation;
-		int state;
-		int file_index;
-		int file_count;
-		long long bytes_done;
-		long long bytes_total;
-	} job[ABS_DL_JOB_CAP];
-} queue_cache_t;
-static queue_cache_t cache;
+static bool unavailable_shown;
 
 static queue_action_cell_t action_cells[QUEUE_ACTION_CELLS];
 
@@ -137,10 +120,16 @@ lv_obj_t *audiobookshelfqueue_screen(void) {
 	return queue_screen;
 }
 
-void audiobookshelfqueue_open(void) {
+static void open_queue(bool podcasts) {
 	if (!queue_screen) return;
+	podcasts_only = podcasts;
+	lv_obj_set_hidden(book_files_row, podcasts);
+	lv_label_set_text(settingsrow_page_title(queue_screen), tr(podcasts ? "abs_podcast_transfer_queue" : "abs_book_downloads"));
 	switch_screen(queue_screen);
 }
+
+void audiobookshelfqueue_open(void) { open_queue(false); }
+void audiobookshelfqueue_open_podcasts(void) { open_queue(true); }
 
 // The §8.1 allowed-actions table, as the row menu offers it. PAUSING and
 // FINALIZING rows open nothing: both are worker-owned transitional states
@@ -155,6 +144,8 @@ static void queue_row_click(void *user, int index, lv_obj_t *row) {
 	int offers = 0;
 	switch (job->state) {
 	case ABS_DL_QUEUED:
+		actions[offers++] = QUEUE_ACT_NEXT;
+		/* fall through */
 	case ABS_DL_FETCHING:
 	case ABS_DL_DOWNLOADING:
 	case ABS_DL_WAITING_NETWORK:
@@ -209,6 +200,9 @@ static void queue_action_cb(void *user) {
 	case QUEUE_ACT_RETRY:
 		ok = abs_download_retry(cell->job_id, error, sizeof(error));
 		break;
+	case QUEUE_ACT_NEXT:
+		ok = abs_download_next(cell->job_id, error, sizeof(error));
+		break;
 	default:
 		return;
 	}
@@ -218,11 +212,37 @@ static void queue_action_cb(void *user) {
 	if (!ok) toast_error(error[0] ? error : tr("audiobookshelf_request_failed"));
 }
 
+static void clear_podcast_queue(void *user) {
+	(void)user;
+	if (podcasts_only && lv_screen_active() == queue_screen && !abs_download_clear_podcast_queue())
+		toast_error(tr("audiobookshelf_request_failed"));
+	poll_once();
+}
+
 static void clear_finished_cb(lv_event_t *e) {
 	(void)e;
+	if (podcasts_only) {
+		confirm_show("abs_podcast_clear_queue", "abs_podcast_clear_queue_note", "ok", clear_podcast_queue, NULL);
+		return;
+	}
 	char error[ABS_DL_ERROR_MAX];
-	if (!abs_download_clear_finished(error, sizeof(error)))
+	if (!abs_download_clear_finished_kind(ABS_DL_KIND_BOOK, error, sizeof(error)))
 		toast_error(error[0] ? error : tr("audiobookshelf_request_failed"));
+}
+
+static int queue_download_percent(void *user, int index) {
+	(void)user;
+	if (!snap || index < 0 || index >= snap->job_count) return DOWNLOAD_PROGRESS_HIDDEN;
+	const abs_download_job_t *job = &snap->jobs[index];
+	if (job->state == ABS_DL_FINALIZING) return 99;
+	if (job->state == ABS_DL_FETCHING) return DOWNLOAD_PROGRESS_UNKNOWN;
+	if (job->state != ABS_DL_DOWNLOADING) return DOWNLOAD_PROGRESS_HIDDEN;
+	if (job->file_count <= 0 || job->bytes_total <= 0) return DOWNLOAD_PROGRESS_UNKNOWN;
+	double file = (double)job->bytes_done / job->bytes_total;
+	if (file < 0) file = 0;
+	if (file > 1) file = 1;
+	int percent = (int)(100.0 * (job->file_index + file) / job->file_count);
+	return percent < 0 ? 0 : percent > 99 ? 99 : percent;
 }
 
 // Row text for one pooled row: title over "<state> · <progress>". Progress is
@@ -241,20 +261,12 @@ static void queue_row_bind(void *user, int index, char *title, size_t title_size
 			 job->title[0] ? job->title : tr("audiobookshelf_queue_untitled"));
 	const char *state = tr(state_keys[job->state]);
 
-	if (job->state == ABS_DL_DOWNLOADING) {
-		// Whole-book percent: finished files count as full, the current file
-		// by its byte counters. Without a server-provided length only the
-		// file position is honest.
-		int percent = -1;
-		if (job->file_count > 0 && job->bytes_total > 0) {
-			long long done = job->bytes_done;
-			if (done < 0) done = 0;
-			if (done > job->bytes_total) done = job->bytes_total;
-			percent = (int)((job->file_index * 100 + done * 100 / job->bytes_total) /
-							job->file_count);
-			if (percent < 0) percent = 0;
-			if (percent > 99) percent = 99; // 100% belongs to DONE, not DOWNLOADING
-		}
+	if (job->state == ABS_DL_DONE && job->committed_bytes > 0) {
+		char size[24];
+		storage_size_format((uint64_t)job->committed_bytes, size, sizeof(size));
+		snprintf(subtitle, subtitle_size, "%s · %s", state, size);
+	} else if (job->state == ABS_DL_DOWNLOADING) {
+		int percent = queue_download_percent(user, index);
 		char file_of[64];
 		if (job->file_count > 0) {
 			snprintf(file_of, sizeof(file_of), tr("audiobookshelf_queue_file_of"),
@@ -279,42 +291,6 @@ static void queue_row_bind(void *user, int index, char *title, size_t title_size
 	}
 }
 
-// The coalescing test between two polls: the engine's transition generation,
-// the job set, the per-job progress counters, or the storage pause changed.
-// The refresh happens after the decision, so the caller paints a snapshot the
-// cache then describes exactly.
-static bool queue_snapshot_changed(const abs_download_snapshot_t *next) {
-	bool changed = false;
-	if (next->generation != cache.generation || next->job_count != cache.count ||
-		next->storage_paused != cache.storage_paused)
-		changed = true;
-	for (int i = 0; i < next->job_count && i < ABS_DL_JOB_CAP; i++) {
-		const abs_download_job_t *job = &next->jobs[i];
-		if (job->id != cache.job[i].id || job->generation != cache.job[i].generation ||
-			(int)job->state != cache.job[i].state ||
-			job->file_index != cache.job[i].file_index ||
-			job->file_count != cache.job[i].file_count ||
-			job->bytes_done != cache.job[i].bytes_done ||
-			job->bytes_total != cache.job[i].bytes_total)
-			changed = true;
-	}
-	cache.generation = next->generation;
-	cache.count = next->job_count;
-	cache.storage_paused = next->storage_paused;
-	memset(cache.job, 0, sizeof(cache.job));
-	for (int i = 0; i < next->job_count && i < ABS_DL_JOB_CAP; i++) {
-		const abs_download_job_t *job = &next->jobs[i];
-		cache.job[i].id = job->id;
-		cache.job[i].generation = job->generation;
-		cache.job[i].state = (int)job->state;
-		cache.job[i].file_index = job->file_index;
-		cache.job[i].file_count = job->file_count;
-		cache.job[i].bytes_done = job->bytes_done;
-		cache.job[i].bytes_total = job->bytes_total;
-	}
-	return changed;
-}
-
 static bool queue_has_terminal(void) {
 	if (!snap) return false;
 	for (int i = 0; i < snap->job_count; i++) {
@@ -331,13 +307,10 @@ static bool queue_has_terminal(void) {
 static void poll_once(void) {
 	poll_count++;
 	if (!snap) return;
-	bool ok = abs_download_snapshot(snap);
-
 	bool changed;
-	if (!ok) {
-		changed = cache.generation != 0 || cache.count != 0 || cache.storage_paused;
-		memset(&cache, 0, sizeof(cache));
-		if (!changed) return;
+	if (!abs_download_snapshot_update(snap, &changed)) {
+		if (unavailable_shown) return;
+		unavailable_shown = true;
 		repaint_count++;
 		abs_list_set_count(list, 0);
 		abs_list_note(list, tr("audiobookshelf_queue_not_available"));
@@ -346,11 +319,21 @@ static void poll_once(void) {
 		return;
 	}
 
-	if (!queue_snapshot_changed(snap)) return; // the coalesced idle tick
+	unavailable_shown = false;
+	if (!changed) return;
+	int visible = 0;
+	for (int i = 0; i < snap->job_count; i++) {
+		if (strcmp(snap->jobs[i].kind, podcasts_only ? ABS_DL_KIND_EPISODE : ABS_DL_KIND_BOOK) ||
+			(podcasts_only && snap->jobs[i].state == ABS_DL_DONE)) continue;
+		if (visible != i) snap->jobs[visible] = snap->jobs[i];
+		visible++;
+	}
+	snap->job_count = visible;
 	repaint_count++;
 
 	lv_obj_set_hidden(storage_note, !snap->storage_paused);
-	lv_obj_set_hidden(clear_row, !queue_has_terminal());
+	lv_label_set_text(settingsrow_name_label(clear_row), tr(podcasts_only ? "abs_podcast_clear_queue" : "audiobookshelf_queue_clear_finished"));
+	lv_obj_set_hidden(clear_row, podcasts_only ? visible == 0 : !queue_has_terminal());
 
 	// Note first, count second: the pooled renderer skips a rebind while the
 	// note is up, so the ordering decides which view the rebind lands on.
@@ -369,7 +352,7 @@ static void poll_timer_cb(lv_timer_t *timer) {
 static void queue_screen_loaded_cb(lv_event_t *e) {
 	(void)e;
 	if (!snap) snap = calloc(1, sizeof(*snap));
-	memset(&cache, 0, sizeof(cache));
+	unavailable_shown = false;
 	if (poll_timer) lv_timer_resume(poll_timer);
 	poll_once(); // paint the present state before the first tick
 }
@@ -382,6 +365,7 @@ static void queue_screen_unloaded_cb(lv_event_t *e) {
 	printf("audiobookshelf: queue screen closed after %u poll ticks (%u repaints)\n",
 		   poll_count, repaint_count);
 	if (snap) {
+		abs_download_snapshot_release(snap);
 		free(snap);
 		snap = NULL;
 	}
@@ -396,14 +380,20 @@ static void queue_screen_delete_cb(lv_event_t *e) {
 		poll_timer = NULL;
 	}
 	if (snap) {
+		abs_download_snapshot_release(snap);
 		free(snap);
 		snap = NULL;
 	}
 }
 
+static void open_book_files_cb(lv_event_t *e) {
+	(void)e;
+	if (!filespage_open_subfolder("Audiobooks/Audiobookshelf")) toast_error("audiobookshelf_queue_none");
+}
+
 void audiobookshelfqueue_init(gui_config_t *cfg) {
 	queue_screen = lv_obj_create(NULL);
-	content = settingsrow_page(queue_screen, cfg, "audiobookshelf_downloads");
+	content = settingsrow_page(queue_screen, cfg, "abs_book_downloads");
 
 	// The clear-finished action and the storage note above the rows, toggled
 	// by the poll when the queue has something to say. Both just hide — the
@@ -426,10 +416,12 @@ void audiobookshelfqueue_init(gui_config_t *cfg) {
 		.row_gap = 8,
 		.bind = queue_row_bind,
 		.click = queue_row_click,
+		.download_percent = queue_download_percent,
 		.user = NULL,
 	};
 	list = abs_list_create(&cfg_list);
 	abs_list_note(list, tr("audiobookshelf_queue_none"));
+	book_files_row = settingsrow_add(content, "abs_manage_book_files", NULL, open_book_files_cb, NULL);
 
 	poll_timer = lv_timer_create(poll_timer_cb, ABS_QUEUE_POLL_MS, NULL);
 	lv_timer_pause(poll_timer); // ticks only while the screen is loaded

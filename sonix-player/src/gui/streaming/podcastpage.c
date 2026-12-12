@@ -9,7 +9,6 @@
 #include <unistd.h>
 
 #include "src/gui/fonts/fonts.h"
-#include "src/system/playback/sleeptimer.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/keyboard.h"
 #include "src/gui/nowplaying/player.h"
@@ -22,6 +21,7 @@
 #include "src/gui/streaming/podcastopml.h"
 #include "src/gui/streaming/qobuzart.h"
 #include "src/gui/shell/settingsrow.h"
+#include "src/gui/shell/download_progress.h"
 #include "src/gui/shell/spinner.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/tabbar.h"
@@ -31,6 +31,7 @@
 #include "src/system/playback/device_state.h"
 #include "src/system/core/lang.h"
 #include "src/system/playback/playlist.h"
+#include "src/system/streaming/abs_episode_playback.h"
 #include "src/system/streaming/podcast.h"
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/podcastdl.h"
@@ -41,6 +42,7 @@
 #include "src/system/device/system.h"
 #include "src/system/core/utils.h"
 #include "src/system/net/wifi.h"
+#include "src/system/net/network_ready.h"
 #include "src/system/net/wifitransfer.h"
 
 // ---------------------------------------------------------------------------
@@ -138,7 +140,7 @@ typedef struct {
 static lv_obj_t *top_block;
 static lv_obj_t *now_header;
 static lv_obj_t *continue_header;
-static listen_row_t listen[LISTEN_ROWS];
+static listen_row_t listen_rows[LISTEN_ROWS];
 
 // What the "on the card" pill shows when the Podcast folder is empty: how to
 // fill it.
@@ -438,7 +440,7 @@ static bool art_any_pending(void) {
 		}
 	}
 	for (int i = 0; i < LISTEN_ROWS; i++) {
-		if (listen[i].cover_waiting) {
+		if (listen_rows[i].cover_waiting) {
 			return true;
 		}
 	}
@@ -2146,7 +2148,7 @@ static void row_menu_cb(lv_event_t *e) {
 
 static lv_obj_t *dl_veil;
 static lv_obj_t *dl_name;
-static lv_obj_t *dl_bar;
+static lv_obj_t *dl_ring;
 static lv_obj_t *dl_amount;
 static lv_obj_t *dl_title;
 static lv_timer_t *dl_timer;
@@ -2163,6 +2165,7 @@ static char dl_feed_title[PODCAST_TITLE_MAX];
 
 static void dl_close(void) {
 	lv_timer_pause(dl_timer);
+	download_progress_set(dl_ring, DOWNLOAD_PROGRESS_HIDDEN);
 	lv_obj_set_hidden(dl_veil, true);
 	power_hold_screen_on(false);
 }
@@ -2170,13 +2173,11 @@ static void dl_close(void) {
 // "12.4 / 58.0 MB", or the bytes alone when the server gave no length.
 static void dl_paint(long long done, long long total) {
 	double done_mb = (double)done / (1024.0 * 1024.0);
-	if (total > 0) {
-		int permille = (int)(done * 1000 / total);
-		lv_bar_set_value(dl_bar, permille, LV_ANIM_OFF);
-		lv_label_set_text_fmt(dl_amount, "%.1f / %.1f MB \xC2\xB7 %d%%", done_mb, (double)total / (1024.0 * 1024.0),
-							  permille / 10);
+	int percent = download_progress_percent(done, total);
+	download_progress_set(dl_ring, percent);
+	if (percent >= 0) {
+		lv_label_set_text_fmt(dl_amount, "%.1f / %.1f MB \xC2\xB7 %d%%", done_mb, (double)total / (1024.0 * 1024.0), percent);
 	} else {
-		lv_bar_set_value(dl_bar, 0, LV_ANIM_OFF);
 		lv_label_set_text_fmt(dl_amount, "%.1f MB", done_mb);
 	}
 }
@@ -2300,14 +2301,7 @@ static void dl_build(gui_config_t *cfg) {
 	lv_obj_add_style(dl_name, &theme_style_text_dim, 0);
 	lv_obj_set_style_text_font(dl_name, &font_ui_20, 0);
 
-	dl_bar = lv_bar_create(card);
-	lv_obj_set_size(dl_bar, lv_pct(100), 12);
-	lv_bar_set_range(dl_bar, 0, 1000);
-	lv_obj_set_style_bg_color(dl_bar, theme()->surface_pressed, LV_PART_MAIN);
-	lv_obj_set_style_bg_opa(dl_bar, LV_OPA_COVER, LV_PART_MAIN);
-	lv_obj_set_style_bg_color(dl_bar, theme()->accent, LV_PART_INDICATOR);
-	lv_obj_set_style_radius(dl_bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-	lv_obj_set_style_radius(dl_bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+	dl_ring = download_progress_create(card, 48);
 
 	dl_amount = lv_label_create(card);
 	lv_obj_add_style(dl_amount, &theme_style_text_dim, 0);
@@ -2370,8 +2364,6 @@ void podcastpage_feed_download_many(const int *indices, int count, const char *f
 		return;
 	}
 
-	// Theme colours are read at every opening: the card is built once.
-	lv_obj_set_style_bg_color(dl_bar, theme()->accent, LV_PART_INDICATOR);
 	lv_obj_set_hidden(dl_veil, false);
 	lv_obj_move_foreground(dl_veil);
 	power_hold_screen_on(true);
@@ -2525,8 +2517,8 @@ static void refresh_corner_buttons(void) {
 static void refresh_pills(void) {
 	refresh_section_tabs();
 	for (int k = 0; k < LISTEN_ROWS; k++) {
-		if (listen[k].bar) {
-			lv_obj_set_style_bg_color(listen[k].bar, theme()->accent, LV_PART_INDICATOR);
+		if (listen_rows[k].bar) {
+			lv_obj_set_style_bg_color(listen_rows[k].bar, theme()->accent, LV_PART_INDICATOR);
 		}
 	}
 }
@@ -2607,7 +2599,7 @@ static void listen_thumb(listen_row_t *row, bool pictured) {
 // The picture of row `k`: the cover of the file at `path`, or the microphone
 // when there is no file to take it from.
 static void listen_cover(int k, const char *path) {
-	listen_row_t *row = &listen[k];
+	listen_row_t *row = &listen_rows[k];
 	char want[512] = "";
 	if (path && path[0] && access(path, F_OK) == 0 && !growfile_is_growing(path)) {
 		snprintf(want, sizeof(want), "%s", path);
@@ -2636,7 +2628,7 @@ static void listen_cover(int k, const char *path) {
 
 static void listen_art_poll(void) {
 	for (int k = 0; k < LISTEN_ROWS; k++) {
-		listen_row_t *row = &listen[k];
+		listen_row_t *row = &listen_rows[k];
 		if (!row->cover_waiting) {
 			continue;
 		}
@@ -2709,7 +2701,9 @@ static void refresh_listening(void) {
 
 	static device_state_t now;
 	device_state_get(&now);
-	bool playing_one = home && !now.live && now.status != AUDIO_STATUS_STOPPED && podcastcache_is_episode(now.current_file);
+	abs_episode_manifest_t abs;
+	bool playing_one = home && !now.live && now.status != AUDIO_STATUS_STOPPED && podcastcache_is_episode(now.current_file) &&
+		!abs_episode_playback_identity(now.current_file, &abs);
 	static char now_id_path[512];
 	static long long now_id;
 	if (playing_one) {
@@ -2717,7 +2711,7 @@ static void refresh_listening(void) {
 			snprintf(now_id_path, sizeof(now_id_path), "%s", now.current_file);
 			now_id = podcastcache_episode_id(now.current_file);
 		}
-		listen_row_t *row = &listen[0];
+		listen_row_t *row = &listen_rows[0];
 		podcaststate_t known;
 		bool described = podcaststate_get(now.current_file, &known) && known.title[0];
 		memset(&row->state, 0, sizeof(row->state));
@@ -2734,7 +2728,7 @@ static void refresh_listening(void) {
 		listen_cover(0, NULL);
 	}
 	lv_obj_set_hidden(now_header, !playing_one);
-	lv_obj_set_hidden(listen[0].button, !playing_one);
+	lv_obj_set_hidden(listen_rows[0].button, !playing_one);
 
 	int shown = 0;
 	if (home) {
@@ -2752,7 +2746,7 @@ static void refresh_listening(void) {
 			if (!on_card && !reachable) {
 				continue;
 			}
-			listen_row_t *row = &listen[1 + shown];
+			listen_row_t *row = &listen_rows[1 + shown];
 			row->state = *st;
 			listen_fill(row, st->title, st->show, st->position, st->duration);
 			listen_cover(1 + shown, on_card ? st->path : NULL);
@@ -2761,7 +2755,7 @@ static void refresh_listening(void) {
 		}
 	}
 	for (int k = 1 + shown; k < LISTEN_ROWS; k++) {
-		lv_obj_set_hidden(listen[k].button, true);
+		lv_obj_set_hidden(listen_rows[k].button, true);
 		listen_cover(k, NULL);
 	}
 	lv_obj_set_hidden(continue_header, shown == 0);
@@ -2777,8 +2771,9 @@ static void listen_tick(void) {
 	}
 	static device_state_t now;
 	device_state_get(&now);
+	abs_episode_manifest_t abs;
 	bool playing_one = listen_home() && !now.live && now.status != AUDIO_STATUS_STOPPED &&
-					   podcastcache_is_episode(now.current_file);
+					   podcastcache_is_episode(now.current_file) && !abs_episode_playback_identity(now.current_file, &abs);
 	if (strcmp(playing_one ? now.current_file : "", listen_now_path) != 0) {
 		refresh_listening();
 		return;
@@ -2786,7 +2781,7 @@ static void listen_tick(void) {
 	if (!playing_one) {
 		return;
 	}
-	listen_row_t *row = &listen[0];
+	listen_row_t *row = &listen_rows[0];
 	listen_fill(row, row->state.title, row->state.show, now.progress_current_secs, now.progress_total_secs);
 	lv_image_set_src(row->action_icon, now.status == AUDIO_STATUS_PLAYING ? &icon_pause_small : &icon_play_small);
 }
@@ -2817,7 +2812,7 @@ static void listen_row_cb(lv_event_t *e) {
 	if (target == row->action || target == row->action_icon) {
 		return;
 	}
-	if (row == &listen[0]) {
+	if (row == &listen_rows[0]) {
 		player_refresh_now_playing();
 		switch_screen(player_screen);
 		return;
@@ -2830,7 +2825,7 @@ static void listen_action_cb(lv_event_t *e) {
 		return;
 	}
 	listen_row_t *row = lv_event_get_user_data(e);
-	if (row == &listen[0]) {
+	if (row == &listen_rows[0]) {
 		player_key_play_pause();
 		listen_tick();
 		return;
@@ -2931,10 +2926,10 @@ static void build_top_block(int width) {
 	lv_obj_set_flex_flow(top_block, LV_FLEX_FLOW_COLUMN);
 
 	now_header = make_header(top_block, "podcast_now_listening");
-	build_listen_row(&listen[0], top_block);
+	build_listen_row(&listen_rows[0], top_block);
 	continue_header = make_header(top_block, "podcast_continue_listening");
 	for (int k = 1; k < LISTEN_ROWS; k++) {
-		build_listen_row(&listen[k], top_block);
+		build_listen_row(&listen_rows[k], top_block);
 	}
 	lv_obj_set_hidden(top_block, true);
 }
@@ -3312,8 +3307,9 @@ static bool show_card_now(void) {
 }
 
 static void run_home_view(job_kind_t kind) {
-	if (kind == JOB_FOLLOWED && show_followed_now()) {
-		return;
+	if (kind == JOB_FOLLOWED) {
+		backfill_start();
+		if (show_followed_now()) return;
 	}
 	if (kind == JOB_CARD) {
 		show_card_now();
@@ -3369,19 +3365,7 @@ static lv_obj_t *corner_button(gui_config_t *cfg, int slot, const lv_image_dsc_t
 	return button;
 }
 
-// Written out rather than borrowed: the function of this name in tidalpage.c is
-// a static of that file. Calling it from here compiles on the host, where the
-// preprocessor removes the branch that uses it, and does not link on the
-// device.
-static bool network_up(void) {
-#ifdef HOST_BUILD
-	return true; // the simulator runs on a machine with a network and no wlan0
-#else
-	wifi_status_t status;
-	wifi_get_status(&status);
-	return status.state == WIFI_STATE_CONNECTED && status.ip[0] != '\0';
-#endif
-}
+static bool network_up(void) { return network_ready(); }
 
 // The row under the network notice: it leads to the Wi-Fi settings.
 static void note_wifi_row_cb(lv_event_t *e) {
@@ -3477,7 +3461,6 @@ static void refresh_page_state(void) {
 		run_home_view(JOB_CARD);
 		return;
 	}
-	backfill_start();
 
 	if (!have_current_list) {
 		// First entry: start from the followed list, which asks nothing of the
@@ -3694,7 +3677,6 @@ static void build_controls_page(gui_config_t *cfg) {
 }
 
 static lv_obj_t *stop_episode_switch;
-static settingsrow_duration_t sleep_row;
 static lv_obj_t *order_pill[2];
 static lv_obj_t *margin_pill[3];
 static const int MARGIN_VALUES[3] = {30, 60, 120};
@@ -3707,11 +3689,6 @@ static void refresh_settings_rows(void) {
 			lv_obj_remove_state(stop_episode_switch, LV_STATE_CHECKED);
 		}
 	}
-	// The control centre switches this timer too, so the switch and the
-	// wheels are read again rather than trusted from the last visit.
-	settingsrow_duration_set_minutes(&sleep_row, sleeptimer_minutes(SLEEPTIMER_PODCAST));
-	settingsrow_duration_expanded(&sleep_row, sleeptimer_enabled(SLEEPTIMER_PODCAST));
-	settingsrow_duration_repaint(&sleep_row);
 	bool oldest = podcastcard_oldest_first();
 	settingsrow_pill_active(order_pill[0], !oldest);
 	settingsrow_pill_active(order_pill[1], oldest);
@@ -3756,16 +3733,6 @@ static void stop_episode_cb(lv_event_t *e) {
 	podcast_set_stop_at_episode_end(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
 
-static void sleep_toggle_cb(lv_event_t *e) {
-	(void)e;
-	sleeptimer_set_enabled(SLEEPTIMER_PODCAST, lv_obj_has_state(sleep_row.toggle, LV_STATE_CHECKED));
-	refresh_settings_rows();
-}
-
-static void sleep_wheel_cb(lv_event_t *e) {
-	(void)e;
-	sleeptimer_set_minutes(SLEEPTIMER_PODCAST, settingsrow_duration_minutes(&sleep_row));
-}
 
 static void build_settings_page(gui_config_t *cfg) {
 	build_controls_page(cfg);
@@ -3775,10 +3742,6 @@ static void build_settings_page(gui_config_t *cfg) {
 
 	settingsrow_add(container, "change_controls", NULL, switch_screen_cb, controls_screen);
 	settingsrow_toggle(container, "podcast_stop_at_end_of_episode", &stop_episode_switch, stop_episode_cb);
-	// Its own, and not the music one: a stretch set for falling asleep to a
-	// podcast should not be counting down over an album the next morning.
-	settingsrow_toggle_duration(container, "sleep_timer", sleep_toggle_cb, sleep_wheel_cb, &sleep_row);
-	settingsrow_duration_set_minutes(&sleep_row, sleeptimer_minutes(SLEEPTIMER_PODCAST));
 
 	// The subscriptions, in and out of other apps.
 	settingsrow_add(container, "podcast_opml_import", NULL, import_opml_row_cb, NULL);
@@ -3941,24 +3904,30 @@ static void queue_watch_cb(lv_timer_t *timer) {
 	// radio awake whether or not the queue moved off it.
 	bool library_queue = playlist_is_library_backed();
 	if (library_queue) {
-		podcastcache_set_protected(NULL, 0);
 		waiting_for_episode = false;
 	}
 
 	int count = playlist_count();
 	int current = playlist_current_index();
 
-	static char queued[PODCASTCACHE_PROTECTED_MAX][512];
-	static const char *queued_ptr[PODCASTCACHE_PROTECTED_MAX];
-	int protect = 0;
-	for (int i = current; !library_queue && i >= 0 && i < count && protect < PODCASTCACHE_PROTECTED_MAX; i++) {
-		if (playlist_path_at(i, queued[protect], sizeof(queued[0]))) {
-			queued_ptr[protect] = queued[protect];
-			protect++;
+	// Cache pruning only needs a new protected window when the queue moves.
+	static unsigned protected_revision;
+	static int protected_from = -2;
+	unsigned revision = playlist_revision();
+	int from = library_queue ? -1 : current;
+	if (revision != protected_revision || from != protected_from) {
+		static char queued[PODCASTCACHE_PROTECTED_MAX][512];
+		const char *queued_ptr[PODCASTCACHE_PROTECTED_MAX];
+		int protect = 0;
+		for (int i = from; i >= 0 && i < count && protect < PODCASTCACHE_PROTECTED_MAX; i++) {
+			if (playlist_path_at(i, queued[protect], sizeof(queued[0]))) {
+				queued_ptr[protect] = queued[protect];
+				protect++;
+			}
 		}
-	}
-	if (!library_queue) {
 		podcastcache_set_protected(queued_ptr, protect);
+		protected_revision = revision;
+		protected_from = from;
 	}
 
 	if (waiting_for_episode) {
@@ -4020,9 +3989,7 @@ void podcastpage_init(gui_config_t *cfg) {
 	lv_timer_pause(art_timer);
 	qobuzart_set_root(storage_sd_root());
 
-	podcastcache_set_root(storage_sd_root());
-	podcastsubs_set_root(storage_sd_root());
-
+	// The cache and podcast database already use the card root set at startup.
 	// Notices only: the first list is asked for by the page when it really
 	// opens, not at player startup -- at startup the card may not have been read
 	// yet and the Wi-Fi may not be up.

@@ -188,9 +188,9 @@ static void run_command(const char *member) {
 	audio_status_t status = audio_get_status();
 
 	if (strcmp(member, "Next") == 0) {
-		gui_notify_key(GUI_KEY_NEXT);
+		gui_notify_key(GUI_KEY_NEXT_SEEK_PODCAST);
 	} else if (strcmp(member, "Previous") == 0) {
-		gui_notify_key(GUI_KEY_PREV);
+		gui_notify_key(GUI_KEY_PREV_SEEK_PODCAST);
 	} else if (strcmp(member, "PlayPause") == 0) {
 		gui_notify_key(GUI_KEY_PLAY_PAUSE);
 	} else if (strcmp(member, "Play") == 0) {

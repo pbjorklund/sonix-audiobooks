@@ -1,10 +1,16 @@
 #include "audiobookshelf.h"
+#include "src/system/net/network_ready.h"
 #include "abs_profiles.h"
 #include "abs_sync.h"
+#include "abs_show_reader.h"
+#include "abs_episode_playback.h"
+#include "abs_cover.h"
+#include <fcntl.h>
 
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -432,6 +438,7 @@ static bool api_request_with(const char *server, const char *token, const char *
 	snprintf(headers, sizeof(headers), "Authorization: Bearer %s\r\n", token);
 	http_req_t req = request ? *request : (http_req_t){0};
 	req.extra_headers = headers;
+	req.same_origin_only = true;
 	req.want_error_body = true;
 	req.op = op; // NULL for every non-queue caller; the wake contract rides here
 
@@ -469,6 +476,116 @@ static bool api_request(const char *path, const http_req_t *request, char **body
 	return ok;
 }
 
+// ABS IDs and file inodes are opaque URI segment values. Reject path-dot
+// segments and values that cannot be carried exactly in every consumer.
+static bool abs_segment(const char *s) {
+	if (!s || !s[0] || strnlen(s, ABS_ID_MAX) >= ABS_ID_MAX || !strcmp(s, ".") || !strcmp(s, ".."))
+		return false;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+		if (*p < 32 || *p == 127 || *p == '/' || *p == '\\') return false;
+	return true;
+}
+
+static bool abs_json_segment(const json_doc_t *doc, int object, const char *name, char out[ABS_ID_MAX]) {
+	int tok = json_get(doc, object, name);
+	// Only accept the bounded, literal wire form for identifiers. This also
+	// prevents an embedded escaped NUL from making two identifiers compare equal.
+	if (tok < 0 || doc->toks[tok].type != JSON_STRING) return false;
+	const json_tok_t *t = &doc->toks[tok];
+	size_t len = (size_t)(t->end - t->start);
+	const char *raw = doc->text + t->start;
+	if (len >= ABS_ID_MAX || memchr(raw, '\\', len)) return false;
+	memcpy(out, raw, len);
+	out[len] = '\0';
+	return abs_segment(out);
+}
+
+void audiobookshelf_progress_free(abs_progress_page_t *page) {
+	json_free(&page->doc);
+	free(page->body);
+	*page = (abs_progress_page_t){0};
+}
+
+bool audiobookshelf_episode_progress(const abs_auth_snapshot_t *auth, http_op_t *op, char *owner, abs_progress_page_t *page) {
+	if (!owner || !page) return false;
+	owner[0] = '\0';
+	if (auth && auth->token[0] && api_request_with(auth->server, auth->token, "/api/me", NULL, &page->body, ABS_TIMEOUT_SECS, NULL, op) &&
+		!http_last_truncated() && page->body && json_parse(page->body, &page->doc) &&
+		abs_json_segment(&page->doc, json_root(&page->doc), "id", owner)) return true;
+	audiobookshelf_progress_free(page);
+	owner[0] = '\0';
+	return false;
+}
+
+static bool audiobookshelf_episode_owner(const abs_auth_snapshot_t *auth, http_op_t *op, char owner[ABS_ID_MAX]) {
+	abs_progress_page_t page = {0};
+	bool ok = audiobookshelf_episode_progress(auth, op, owner, &page);
+	audiobookshelf_progress_free(&page);
+	return ok;
+}
+
+static bool episode_with_op(const abs_auth_snapshot_t *auth, const char *show_id,
+	const char *episode_id, abs_episode_t *out, http_op_t *op, int *status) {
+	if (!auth || !auth->token[0] || !out || !abs_segment(show_id) || !abs_segment(episode_id)) return false;
+	memset(out, 0, sizeof(*out));
+	char show[ABS_ID_MAX * 3], episode[ABS_ID_MAX * 3], file[ABS_ID_MAX * 3];
+	char path[ABS_ID_MAX * 6 + 40];
+	http_url_encode(show_id, show, sizeof(show));
+	http_url_encode(episode_id, episode, sizeof(episode));
+	snprintf(path, sizeof(path), "/api/podcasts/%s/episode/%s", show, episode);
+	char *body = NULL;
+	bool ok = api_request_with(auth->server, auth->token, path, NULL, &body, ABS_TIMEOUT_SECS, status, op);
+	json_doc_t doc;
+	if (!ok || http_last_truncated() || !body || !json_parse(body, &doc)) {
+		if (ok) set_error("Audiobookshelf returned invalid episode data.");
+		free(body);
+		return false;
+	}
+	int root = json_root(&doc);
+	int audio = json_get(&doc, root, "audioFile");
+	ok = abs_json_segment(&doc, root, "libraryItemId", out->show_id) && !strcmp(show_id, out->show_id) &&
+		abs_json_segment(&doc, root, "id", out->episode_id) && !strcmp(episode_id, out->episode_id) &&
+		abs_json_segment(&doc, audio, "ino", out->file_id);
+	if (ok) {
+		int metadata = json_get(&doc, audio, "metadata");
+		json_obj_str(&doc, root, "title", out->title, sizeof(out->title));
+		json_obj_str(&doc, root, "description", out->description, sizeof(out->description));
+		out->published_ms = json_obj_llong(&doc, root, "publishedAt", 0);
+		if (out->published_ms < 0) out->published_ms = 0;
+		json_obj_str(&doc, audio, "mimeType", out->track.mime, sizeof(out->track.mime));
+		json_obj_str(&doc, metadata, "filename", out->track.filename, sizeof(out->track.filename));
+		out->file_updated_ms = json_obj_llong(&doc, audio, "updatedAt", 0);
+		out->track.size = json_obj_llong(&doc, metadata, "size", -1);
+		if (out->track.size <= 0) out->track.size = -1;
+		out->track.duration = json_double(&doc, json_get(&doc, audio, "duration"), 0);
+		if (!isfinite(out->track.duration) || out->track.duration < 0) out->track.duration = 0;
+		out->track.index = 1;
+		int chapters = json_get(&doc, root, "chapters");
+		int count = json_len(&doc, chapters);
+		for (int i = 0; i < count && out->chapter_count < 128; i++) {
+			int entry = json_at(&doc, chapters, i);
+			double start = json_double(&doc, json_get(&doc, entry, "start"), -1);
+			if (!isfinite(start) || start < 0 || (out->track.duration > 0 && start >= out->track.duration)) continue;
+			int at = out->chapter_count++;
+			out->chapters[at].start = start;
+			json_obj_str(&doc, entry, "title", out->chapters[at].title, sizeof(out->chapters[at].title));
+		}
+		http_url_encode(out->file_id, file, sizeof(file));
+		snprintf(out->track.content_url, sizeof(out->track.content_url), "/api/items/%s/file/%s", show, file);
+	} else {
+		memset(out, 0, sizeof(*out));
+		set_error("Audiobookshelf did not return audio for this episode.");
+	}
+	json_free(&doc);
+	free(body);
+	return ok;
+}
+
+bool audiobookshelf_episode(const abs_auth_snapshot_t *auth, const char *show_id,
+	const char *episode_id, abs_episode_t *out, http_op_t *op) {
+	return episode_with_op(auth, show_id, episode_id, out, op, NULL);
+}
+
 static bool update_progress(const char *item_id, double current, double duration, bool finished,
 	long long updated_ms, const char *server, int *status_out) {
 	char id[ABS_ID_MAX * 3];
@@ -495,7 +612,7 @@ static bool update_progress(const char *item_id, double current, double duration
 }
 
 static bool read_progress(const char *item_id, const char *server, abs_remote_progress_t *out,
-	int *status_out) {
+	int *status_out, const abs_auth_snapshot_t *playback_auth) {
 	memset(out, 0, sizeof(*out));
 	char id[ABS_ID_MAX * 3], path[ABS_ID_MAX * 3 + 32];
 	http_url_encode(item_id, id, sizeof(id));
@@ -506,7 +623,9 @@ static bool read_progress(const char *item_id, const char *server, abs_remote_pr
 	// §12.4: the diagnostics recorder classifies the failure from the exact
 	// status this GET ended with; callers without a diagnostics interest keep
 	// their old behavior apart from writing one stack int.
-	bool ok = api_request(path, &req, &body, status_out ? status_out : &status, server);
+	int *reply = status_out ? status_out : &status;
+	bool ok = playback_auth ? api_request_with(server, playback_auth->token, path, &req, &body, 3, reply, NULL) :
+		api_request(path, &req, &body, reply, server);
 	out->server_now_ms = http_last_server_time_ms();
 	if (!ok) {
 		int ended = status_out ? *status_out : status;
@@ -514,7 +633,7 @@ static bool read_progress(const char *item_id, const char *server, abs_remote_pr
 		return ended == 404; // §12.3 line 1181: no remote progress is not an error
 	}
 	json_doc_t doc;
-	if (!body || !json_parse(body, &doc)) { free(body); return false; }
+	if (!body || http_last_truncated() || !json_parse(body, &doc)) { free(body); return false; }
 	int root = json_root(&doc);
 	char returned_id[ABS_ID_MAX];
 	json_obj_str(&doc, root, "libraryItemId", returned_id, sizeof(returned_id));
@@ -611,13 +730,298 @@ static bool local_progress(const progress_job_t *job, char *item_id, size_t id_s
 	return true;
 }
 
-static bool progress_online(void) {
-#ifdef HOST_BUILD
-	return true;
-#else
-	return wifi_get_enabled();
-#endif
+// Bind to the exact server credential that owned playback. Rotating a key
+// leaves its pending entries intact rather than delivering them to another user.
+static void history_scope(const char *server, const char *token, char out[65]) {
+	sha256_ctx ctx;
+	sha256_init(&ctx);
+	sha256_update(&ctx, server, strlen(server) + 1);
+	sha256_update(&ctx, token, strlen(token));
+	sha256_final_hex(&ctx, out);
 }
+
+static bool history_id_chars(const char *id) {
+	return id[0] && id[strspn(id, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_")] == '\0';
+}
+
+static void episode_history_scope(const char *server, const char *owner, char out[65]) {
+	sha256_ctx ctx;
+	sha256_init(&ctx);
+	sha256_update(&ctx, "abs-podcast", sizeof("abs-podcast"));
+	sha256_update(&ctx, server, strlen(server) + 1);
+	sha256_update(&ctx, owner, strlen(owner));
+	sha256_final_hex(&ctx, out);
+}
+
+static long long history_now_ms(void) {
+	struct timespec ts;
+	if (clock_gettime(CLOCK_REALTIME, &ts) != 0 || ts.tv_sec < 1577836800) return 0;
+	return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+void audiobookshelf_history_begin(abs_history_capture_t *c, const char *file) {
+	memset(c, 0, sizeof(*c));
+	if (!file || strlen(file) >= sizeof(((progress_job_t *)0)->file) || !sync_credentials_available()) return;
+	c->generation = audiobookdb_history_generation();
+	abs_episode_manifest_t episode;
+	if (abs_episode_playback_identity(file, &episode)) {
+		if (!history_id_chars(episode.show) || !history_id_chars(episode.episode) || episode.duration <= 0) return;
+		strcpy(c->session.item, episode.show);
+		strcpy(c->session.episode, episode.episode);
+		c->session.duration = episode.duration;
+		episode_history_scope(episode.server, episode.owner, c->session.scope);
+	} else {
+		progress_job_t job = {0};
+		if (!audiobookdb_book_for_file(file, job.book, sizeof(job.book))) return;
+		snprintf(job.file, sizeof(job.file), "%s", file);
+		char bound[ABS_SERVER_MAX], server[ABS_SERVER_MAX], token[ABS_TOKEN_MAX] = "";
+		legacy_manifest_binding(bound, sizeof(bound));
+		if (!local_progress(&job, c->session.item, sizeof(c->session.item), &c->track_offset,
+							&c->session.duration, bound, sizeof(bound), NULL, NULL) ||
+			!history_id_chars(c->session.item) || !bound[0]) return;
+		if (!request_credentials_copy(bound, server, sizeof(server), token, sizeof(token)) || strcmp(server, bound)) {
+			memset(token, 0, sizeof(token));
+			return;
+		}
+		history_scope(server, token, c->session.scope);
+		memset(token, 0, sizeof(token));
+	}
+	c->session.started_ms = history_now_ms();
+	unsigned char b[16];
+	FILE *random = fopen("/dev/urandom", "rb");
+	if (!random) return;
+	bool ok = fread(b, 1, sizeof(b), random) == sizeof(b);
+	fclose(random);
+	if (!ok || !c->session.started_ms) return;
+	b[6] = (b[6] & 15) | 64;
+	b[8] = (b[8] & 63) | 128;
+	snprintf(c->session.id, sizeof(c->session.id),
+		"%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+		b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+}
+
+void audiobookshelf_history_finish(abs_history_capture_t *c, double position) {
+	if (!c->session.id[0] || c->rendered < 0.001) return;
+	if (!c->session.ended_ms) {
+		c->session.ended_ms = history_now_ms();
+		c->session.played_ms = (long long)(c->rendered * 1000);
+		c->session.position = fmax(0, fmin(c->session.duration, c->track_offset + position));
+	}
+	if (!audiobookdb_history_enqueue(c->generation, &c->session)) return;
+	memset(c, 0, sizeof(*c));
+	pthread_mutex_lock(&progress_lock);
+	progress_wake = true;
+	pthread_cond_signal(&progress_cond);
+	pthread_mutex_unlock(&progress_lock);
+}
+
+static bool history_upload(const abs_auth_snapshot_t *profile, const char *owner) {
+	char scope[65];
+	if (owner) episode_history_scope(profile->server, owner, scope);
+	else history_scope(profile->server, profile->token, scope);
+	abs_history_session_t s;
+	unsigned generation;
+	if (!audiobookdb_history_next(scope, &s, &generation) || !history_id_chars(s.item) || !history_id_chars(s.id) ||
+		(owner && !history_id_chars(s.episode)) || (!owner && s.episode[0])) return false;
+	// Do not let the session API move the cursor. The existing resume worker
+	// must first have put an equal-or-newer position on the server. Its
+	// authenticated GET and this POST use one immutable credential snapshot.
+	char path[ABS_ID_MAX * 6 + 32], *body = NULL;
+	if (owner) snprintf(path, sizeof(path), "/api/me/progress/%s/%s", s.item, s.episode);
+	else snprintf(path, sizeof(path), "/api/me/progress/%s", s.item);
+	bool ok = api_request_with(profile->server, profile->token, path, NULL, &body, 10, NULL, NULL);
+	json_doc_t doc;
+	long long last = 0;
+	if (ok && body && json_parse(body, &doc)) {
+		int root = json_root(&doc);
+		last = json_obj_llong(&doc, root, "lastUpdate", 0);
+		if (owner) {
+			char item[ABS_ID_MAX], episode[ABS_ID_MAX];
+			long long server_now = http_last_server_time_ms();
+			if (!abs_json_segment(&doc, root, "libraryItemId", item) || strcmp(item, s.item) ||
+				!abs_json_segment(&doc, root, "episodeId", episode) || strcmp(episode, s.episode) ||
+				server_now < 1577836800000LL || last > server_now + 300000 ||
+				llabs(history_now_ms() - server_now) > 300000) last = 0;
+		}
+		json_free(&doc);
+	}
+	free(body);
+	if (last <= s.started_ms || generation != audiobookdb_history_generation()) return false;
+	long long stamp = s.ended_ms < last ? s.ended_ms : last - 1;
+	char episode_field[160] = "";
+	if (owner) {
+		if (s.wire_ms > 0) stamp = s.wire_ms;
+		if (stamp >= last || stamp < s.started_ms ||
+			(!s.wire_ms && !audiobookdb_history_set_wire(generation, scope, s.id, stamp))) return false;
+		snprintf(episode_field, sizeof(episode_field), ",\"episodeId\":\"%s\"", s.episode);
+	}
+	char payload[704];
+	int n = snprintf(payload, sizeof(payload),
+		"{\"sessions\":[{\"id\":\"%s\",\"libraryItemId\":\"%s\",\"mediaType\":\"%s\"%s,\"playMethod\":3,"
+		"\"mediaPlayer\":\"Sonix\",\"startedAt\":%lld,\"updatedAt\":%lld,\"timeListening\":%.3f,\"currentTime\":%.3f,\"duration\":%.3f}]}",
+		s.id, s.item, owner ? "podcast" : "book", episode_field, s.started_ms, stamp,
+		s.played_ms / 1000.0, s.position, s.duration);
+	if (n < 0 || (size_t)n >= sizeof(payload)) return false;
+	http_req_t req = {.method = "POST", .body = payload, .content_type = "application/json"};
+	body = NULL;
+	ok = api_request_with(profile->server, profile->token, "/api/session/local-all", &req, &body, 10, NULL, NULL);
+	bool accepted = false;
+	if (ok && body && json_parse(body, &doc)) {
+		int results = json_get(&doc, json_root(&doc), "results");
+		if (json_len(&doc, results) == 1) {
+			int result = json_at(&doc, results, 0);
+			char id[sizeof(s.id)];
+			json_obj_str(&doc, result, "id", id, sizeof(id));
+			accepted = !strcmp(id, s.id) && json_obj_bool(&doc, result, "success", false);
+		}
+		json_free(&doc);
+	}
+	free(body);
+	return accepted && audiobookdb_history_ack(generation, scope, s.id);
+}
+
+static bool episode_progress_path(const abs_episode_manifest_t *id, char *out, size_t cap) {
+	if (!abs_segment(id->show) || !abs_segment(id->episode)) return false;
+	char show[ABS_ID_MAX * 3], episode[ABS_ID_MAX * 3];
+	http_url_encode(id->show, show, sizeof(show));
+	http_url_encode(id->episode, episode, sizeof(episode));
+	int n = snprintf(out, cap, "/api/me/progress/%s/%s", show, episode);
+	return n > 0 && (size_t)n < cap;
+}
+
+static bool episode_progress_read(const abs_auth_snapshot_t *auth, const abs_episode_manifest_t *id,
+	abs_remote_progress_t *remote, double *duration, http_op_t *op, int timeout) {
+	memset(remote, 0, sizeof(*remote));
+	char path[ABS_ID_MAX * 6 + 32], *body = NULL, show[ABS_ID_MAX], episode[ABS_ID_MAX];
+	if (!episode_progress_path(id, path, sizeof(path))) return false;
+	int status = 0;
+	bool ok = api_request_with(auth->server, auth->token, path, NULL, &body, timeout, &status, op);
+	remote->server_now_ms = http_last_server_time_ms();
+	if (!ok) { free(body); return status == 404; }
+	json_doc_t doc;
+	if (!body || http_last_truncated() || !json_parse(body, &doc)) { free(body); return false; }
+	int root = json_root(&doc);
+	remote->seconds = json_double(&doc, json_get(&doc, root, "currentTime"), -1);
+	remote->finished = json_obj_bool(&doc, root, "isFinished", false);
+	remote->updated_ms = json_obj_llong(&doc, root, "lastUpdate", 0);
+	remote->exists = true;
+	double value = json_double(&doc, json_get(&doc, root, "duration"), 0);
+	if (isfinite(value) && value > 0) *duration = value;
+	ok = abs_json_segment(&doc, root, "libraryItemId", show) && !strcmp(show, id->show) &&
+		abs_json_segment(&doc, root, "episodeId", episode) && !strcmp(episode, id->episode) &&
+		isfinite(remote->seconds) && remote->seconds >= 0;
+	json_free(&doc);
+	free(body);
+	return ok;
+}
+
+static bool episode_progress_patch(const abs_auth_snapshot_t *auth, const abs_episode_checkpoint_t *s,
+	long long stamp, http_op_t *op) {
+	char path[ABS_ID_MAX * 6 + 32], json[256], date[64] = "", *body = NULL;
+	if (!episode_progress_path(&s->identity, path, sizeof(path))) return false;
+	if (stamp > 0) snprintf(date, sizeof(date), ",\"lastUpdate\":%lld", stamp);
+	int n = snprintf(json, sizeof(json), "{\"currentTime\":%.3f,\"duration\":%.3f,\"isFinished\":%s,"
+		"\"markAsFinishedTimeRemaining\":0%s}", s->seconds, s->duration, s->finished ? "true" : "false", date);
+	if (n < 0 || (size_t)n >= sizeof(json)) return false;
+	http_req_t req = {.method = "PATCH", .content_type = "application/json", .body = json, .allow_empty_body = true};
+	bool ok = api_request_with(auth->server, auth->token, path, &req, &body, 10, NULL, op);
+	free(body);
+	return ok;
+}
+
+void audiobookshelf_episode_refresh_position(const abs_auth_snapshot_t *auth, const abs_episode_manifest_t *id,
+		http_op_t *op) {
+	if (!auth || !id || strcmp(auth->server, id->server) || !id->owner[0] || abs_episode_playback_active(id)) return;
+	abs_episode_checkpoint_t base = {.identity = *id, .duration = id->duration};
+	unsigned generation;
+	bool exists = audiobookdb_episode_get(id, &base, &generation);
+	abs_episode_checkpoint_t next = base;
+	abs_remote_progress_t remote;
+	if (!episode_progress_read(auth, id, &remote, &next.duration, op, 3) || !remote.exists ||
+		http_op_cancelled(op) || abs_episode_playback_active(id)) return;
+	if (exists && base.dirty && abs_sync_decide(base.seconds, base.finished, base.updated_ms, &remote,
+		history_now_ms()) != ABS_DECISION_DOWNLOAD) return;
+	if (exists && !base.dirty && base.updated_ms > 0 && remote.updated_ms > 0 &&
+		remote.updated_ms <= base.updated_ms) return;
+	next.seconds = remote.seconds;
+	next.finished = remote.finished;
+	next.updated_ms = remote.updated_ms > 0 ? remote.updated_ms : 0;
+	audiobookdb_episode_apply(generation, &base, &next);
+}
+
+bool audiobookshelf_episode_reconcile(const abs_auth_snapshot_t *auth, const abs_episode_manifest_t *id, http_op_t *op) {
+	if (!auth || !id || strcmp(auth->server, id->server) || !id->owner[0]) return false;
+	if (abs_episode_playback_active(id)) return false;
+	abs_episode_checkpoint_t base = {.identity = *id, .duration = id->duration};
+	unsigned generation;
+	bool exists = audiobookdb_episode_get(id, &base, &generation);
+	long long now = history_now_ms();
+	if (exists && !audiobookdb_episode_attempt(generation, &base, now)) return false;
+	abs_remote_progress_t remote;
+	abs_episode_checkpoint_t next = base;
+	for (int i = 0; i < 2; i++) {
+		if (!episode_progress_read(auth, id, &remote, &next.duration, op, 10)) return false;
+		if (http_op_cancelled(op) || abs_episode_playback_active(id)) return false;
+		if (!remote.exists && (!exists || !base.dirty)) return true;
+		abs_decision_t decision = !exists || !base.dirty ? ABS_DECISION_DOWNLOAD :
+			abs_sync_decide(base.seconds, base.finished, base.updated_ms, &remote, now);
+		if (decision != ABS_DECISION_UPLOAD) {
+			if (exists && !base.dirty && base.finished == remote.finished &&
+				fabs(base.seconds - remote.seconds) <= 0.01 && base.updated_ms == remote.updated_ms) return true;
+			next.seconds = remote.seconds;
+			next.finished = remote.finished;
+			next.updated_ms = remote.updated_ms > 0 ? remote.updated_ms : 0;
+			return audiobookdb_episode_apply(generation, &base, &next);
+		}
+	}
+	if (http_op_cancelled(op) || generation != audiobookdb_history_generation() || abs_episode_playback_active(id)) return false;
+	abs_episode_checkpoint_t latest;
+	if (!audiobookdb_episode_get(id, &latest, NULL) || latest.revision != base.revision) return false;
+	long long stamp = abs_sync_clock_valid(base.updated_ms, &remote, now) ? base.updated_ms : 0;
+	bool restarting = remote.exists && remote.finished && !base.finished && base.seconds > 0;
+	if (!episode_progress_patch(auth, &base, stamp, op) ||
+		!episode_progress_read(auth, id, &remote, &next.duration, op, 10) || !remote.exists) return false;
+	if (restarting && !remote.finished && remote.seconds == 0) {
+		if (http_op_cancelled(op) || generation != audiobookdb_history_generation() || abs_episode_playback_active(id) ||
+			!audiobookdb_episode_get(id, &latest, NULL) || latest.revision != base.revision ||
+			!episode_progress_patch(auth, &base, stamp, op) ||
+			!episode_progress_read(auth, id, &remote, &next.duration, op, 10) || !remote.exists) return false;
+	}
+	if (remote.finished != base.finished || (!base.finished && fabs(remote.seconds - base.seconds) > 0.01)) return false;
+	next.seconds = remote.seconds;
+	next.finished = remote.finished;
+	next.updated_ms = remote.updated_ms > 0 ? remote.updated_ms : 0;
+	return audiobookdb_episode_apply(generation, &base, &next);
+}
+
+static void episode_progress_pass(const abs_auth_snapshot_t *auth, bool reconnect) {
+	char owner[ABS_ID_MAX];
+	if (!abs_episode_owner_cached(auth, owner)) return;
+	long long now = history_now_ms();
+	long long before = reconnect ? now + 240000 : now - 60000;
+	abs_episode_checkpoint_t checkpoint;
+	bool pending = audiobookdb_episode_next(auth->server, owner, before, &checkpoint);
+	char scope[65], verified[ABS_ID_MAX];
+	episode_history_scope(auth->server, owner, scope);
+	abs_history_session_t session;
+	unsigned epoch;
+	bool history_pending = audiobookdb_history_next(scope, &session, &epoch);
+	if ((!pending && !history_pending) || !audiobookshelf_episode_owner(auth, NULL, verified) || strcmp(owner, verified)) return;
+	for (int n = 0; pending && n < 4; n++) {
+		if (!audiobookshelf_episode_reconcile(auth, &checkpoint.identity, NULL) ||
+			!audiobookdb_episode_next(auth->server, owner, now - 60000, &checkpoint)) break;
+	}
+	for (int i = 0; history_pending && i < 2 && history_upload(auth, owner); i++) {}
+}
+
+void audiobookshelf_episode_progress_wake(void) {
+	pthread_mutex_lock(&progress_lock);
+	progress_wake = true;
+	pthread_cond_signal(&progress_cond);
+	pthread_mutex_unlock(&progress_lock);
+}
+
+static bool progress_online(void) { return network_ready(); }
 
 static void progress_publish(const char *file, audiobookshelf_sync_status_t status) {
 	pthread_mutex_lock(&progress_lock);
@@ -677,7 +1081,7 @@ static int reconcile_progress(audiobookdb_abs_checkpoint_t *checkpoint, const pr
 	*class_out = "";
 	abs_remote_progress_t remote;
 	int status = 0;
-	if (!read_progress(item, server, &remote, &status)) {
+	if (!read_progress(item, server, &remote, &status, NULL)) {
 		*class_out = abs_diag_class(status);
 		return 0;
 	}
@@ -738,7 +1142,7 @@ static int reconcile_progress(audiobookdb_abs_checkpoint_t *checkpoint, const pr
 			return 2;
 		}
 		// Re-read immediately before the write; ABS has no conditional PATCH.
-		if (check == 0 && !read_progress(item, server, &remote, &status)) {
+		if (check == 0 && !read_progress(item, server, &remote, &status, NULL)) {
 			*class_out = abs_diag_class(status);
 			return 0;
 		}
@@ -753,7 +1157,7 @@ static int reconcile_progress(audiobookdb_abs_checkpoint_t *checkpoint, const pr
 	if (restarting) {
 		// ABS clears currentTime when un-finishing; restore it only after
 		// confirming that transition, not if another client moved meanwhile.
-		if (!read_progress(item, server, &remote, &status)) {
+		if (!read_progress(item, server, &remote, &status, NULL)) {
 			*class_out = abs_diag_class(status);
 			return 0;
 		}
@@ -767,7 +1171,7 @@ static int reconcile_progress(audiobookdb_abs_checkpoint_t *checkpoint, const pr
 		}
 	}
 	// A successful status alone is not proof that the server kept our position.
-	if (!read_progress(item, server, &remote, &status)) {
+	if (!read_progress(item, server, &remote, &status, NULL)) {
 		*class_out = abs_diag_class(status);
 		return 0;
 	}
@@ -778,6 +1182,45 @@ static int reconcile_progress(audiobookdb_abs_checkpoint_t *checkpoint, const pr
 	}
 	checkpoint->server_updated_ms = remote.updated_ms;
 	return 1;
+}
+
+void audiobookshelf_book_refresh_position(const char *book, const char *file) {
+	audiobookdb_abs_checkpoint_t base;
+	if (!audiobookdb_abs_get(book, &base) || abs_download_sync_blocked(file)) return;
+	progress_job_t job = {.seconds = base.seconds, .finished = base.finished};
+	snprintf(job.book, sizeof(job.book), "%s", book);
+	snprintf(job.file, sizeof(job.file), "%s", file);
+	char item[ABS_ID_MAX], bound[ABS_SERVER_MAX];
+	legacy_manifest_binding(bound, sizeof(bound));
+	double current, duration;
+	if (!local_progress(&job, item, sizeof(item), &current, &duration, bound, sizeof(bound), NULL, NULL) || !bound[0]) return;
+	abs_auth_snapshot_t auth = {0};
+	abs_remote_progress_t remote;
+	bool found = request_credentials_copy(bound, auth.server, sizeof(auth.server), auth.token, sizeof(auth.token)) &&
+		!strcmp(auth.server, bound) && read_progress(item, bound, &remote, NULL, &auth) && remote.exists;
+	if (found) {
+		abs_auth_snapshot_t latest = {0};
+		found = request_credentials_copy(bound, latest.server, sizeof(latest.server), latest.token, sizeof(latest.token)) &&
+			!strcmp(auth.server, latest.server) && !strcmp(auth.token, latest.token);
+		abs_profiles_snapshot_wipe(&latest);
+	}
+	abs_profiles_snapshot_wipe(&auth);
+	if (!found || (!base.synced && base.file[0] && abs_sync_decide(current, base.finished, base.updated_ms,
+		&remote, history_now_ms()) != ABS_DECISION_DOWNLOAD)) return;
+	if (base.synced && remote.updated_ms > 0 && remote.updated_ms < base.server_updated_ms) return;
+	job.seconds = remote.seconds;
+	job.finished = remote.finished;
+	char target[512], owner[512], mapped_server[ABS_SERVER_MAX], mapped_item[ABS_ID_MAX];
+	snprintf(mapped_server, sizeof(mapped_server), "%s", bound);
+	double seconds;
+	if (!local_progress(&job, mapped_item, sizeof(mapped_item), &current, &duration, mapped_server,
+		sizeof(mapped_server), target, &seconds) || !target[0] || strcmp(mapped_item, item) ||
+		strcmp(mapped_server, bound) || !audiobookdb_book_for_file(target, owner, sizeof(owner)) ||
+		strcmp(owner, book) || access(target, R_OK) || abs_download_sync_blocked(target)) return;
+	long long stamp = remote.updated_ms >= 1577836800000LL &&
+		remote.updated_ms <= remote.server_now_ms + 300000 ? remote.updated_ms : 0;
+	if (!strcmp(base.file, target) && fabs(base.seconds - seconds) <= 0.01 && base.finished == remote.finished) return;
+	audiobook_sync_import(&base, bound, target, seconds, remote.finished, stamp);
 }
 
 static void *progress_worker(void *unused) {
@@ -889,6 +1332,10 @@ static void *progress_worker(void *unused) {
 				progress_refresh_status();
 				if (failed) break; // one unavailable server must not block the next profile (§11.4 step 2)
 			}
+		}
+		for (int i = 0; i < pass_count && progress_online(); i++) {
+			episode_progress_pass(&passes[i], reconnect);
+			for (int n = 0; n < 2 && history_upload(&passes[i], NULL); n++) {}
 		}
 		// Token bytes live here between requests; nothing retains them.
 		for (int i = 0; i < pass_count; i++) abs_profiles_snapshot_wipe(&passes[i]);
@@ -1048,8 +1495,350 @@ static void read_item(const json_doc_t *doc, int object, audiobookshelf_item_t *
 	if (!item->title[0]) snprintf(item->title, sizeof(item->title), "Untitled");
 }
 
-// One server items page into the caller's bounded array. `total` is the
-// server's overall count for the current sort/filter (§10.1 page controls).
+static bool read_episode_row(const json_doc_t *doc, int object, abs_episode_row_t *row) {
+	memset(row, 0, sizeof(*row));
+	if (!abs_json_segment(doc, object, "libraryItemId", row->show_id) ||
+		!abs_json_segment(doc, object, "id", row->episode_id)) return false;
+	json_obj_str(doc, object, "title", row->title, sizeof(row->title));
+	row->published_ms = json_obj_llong(doc, object, "publishedAt", 0);
+	row->added_ms = json_obj_llong(doc, object, "addedAt", 0);
+	row->duration = json_double(doc, json_get(doc, object, "duration"), 0);
+	if (!isfinite(row->duration) || row->duration < 0) row->duration = 0;
+	return true;
+}
+
+typedef struct {
+	abs_episode_row_t **rows;
+	int count;
+	bool remote;
+} episode_state_rows_t;
+
+static int episode_row_id_order(const void *a, const void *b) {
+	const abs_episode_row_t *const *x = a, *const *y = b;
+	return strcmp((*x)->episode_id, (*y)->episode_id);
+}
+
+static void apply_episode_state(const char *episode, double seconds, bool finished, bool dirty, void *user) {
+	episode_state_rows_t *index = user;
+	if (index->remote && !dirty) return;
+	int lo = 0, hi = index->count;
+	while (lo < hi) {
+		int mid = lo + (hi - lo) / 2;
+		abs_episode_row_t *row = index->rows[mid];
+		int cmp = strcmp(episode, row->episode_id);
+		if (cmp < 0) hi = mid;
+		else if (cmp > 0) lo = mid + 1;
+		else {
+			row->finished = finished;
+			row->in_progress = !finished && seconds > 0;
+			return;
+		}
+	}
+}
+
+bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *owner,
+	abs_episode_row_t *rows, int count, http_op_t *op, const abs_progress_page_t *progress, unsigned generation) {
+	if (!auth || !owner || !owner[0] || count < 0 || (count && !rows)) return false;
+	char verified[ABS_ID_MAX];
+	json_doc_t doc = progress ? progress->doc : (json_doc_t){0};
+	// Index full-show rows for the batched local checkpoint lookup.
+	episode_state_rows_t index = {.count = count};
+	bool single_show = count > 0;
+	for (int i = 1; i < count && single_show; i++) single_show = !strcmp(rows[i].show_id, rows[0].show_id);
+	if (single_show && (index.rows = malloc((size_t)count * sizeof(*index.rows)))) {
+		for (int i = 0; i < count; i++) index.rows[i] = &rows[i];
+		qsort(index.rows, (size_t)count, sizeof(*index.rows), episode_row_id_order);
+	}
+	bool got_snapshot = false;
+	if (doc.toks && abs_json_segment(&doc, json_root(&doc), "id", verified) && !strcmp(verified, owner)) {
+		int array = json_get(&doc, json_root(&doc), "mediaProgress");
+		if (array >= 0 && doc.toks[array].type == JSON_ARRAY) {
+			got_snapshot = true;
+			for (int at = array + 1; at < doc.count && doc.toks[at].start < doc.toks[array].end; at++) {
+				if (http_op_cancelled(op)) break;
+				if (doc.toks[at].parent != array || doc.toks[at].type != JSON_OBJECT) continue;
+				char show[ABS_ID_MAX], episode[ABS_ID_MAX];
+				if (!abs_json_segment(&doc, at, "episodeId", episode) ||
+					!abs_json_segment(&doc, at, "libraryItemId", show)) continue;
+				bool finished = json_obj_bool(&doc, at, "isFinished", false);
+				double seconds = json_double(&doc, json_get(&doc, at, "currentTime"), 0);
+				if (generation) abs_episode_sync_download(auth->server, owner, show, episode, finished, seconds,
+					json_obj_llong(&doc, at, "lastUpdate", 0), generation, op);
+				if (!count) continue;
+				if (index.rows) {
+					if (!strcmp(rows[0].show_id, show)) apply_episode_state(episode, seconds, finished, false, &index);
+				} else for (int i = 0; i < count; i++) {
+					if (strcmp(rows[i].episode_id, episode) || strcmp(rows[i].show_id, show)) continue;
+					rows[i].finished = finished;
+					rows[i].in_progress = !finished && seconds > 0;
+					break;
+				}
+			}
+		}
+	}
+	if (index.rows) {
+		index.remote = got_snapshot;
+		if (!http_op_cancelled(op)) audiobookdb_episode_states(auth->server, owner, rows[0].show_id, apply_episode_state, &index);
+		free(index.rows);
+		return got_snapshot;
+	}
+	for (int i = 0; i < count && !http_op_cancelled(op); i++) {
+		abs_episode_manifest_t id = {0};
+		strcpy(id.server, auth->server); strcpy(id.owner, owner);
+		strcpy(id.show, rows[i].show_id); strcpy(id.episode, rows[i].episode_id);
+		abs_episode_checkpoint_t s;
+		if (audiobookdb_episode_get(&id, &s, NULL) && (!got_snapshot || s.dirty)) {
+			rows[i].finished = s.finished;
+			rows[i].in_progress = !s.finished && s.seconds > 0;
+		}
+	}
+	return got_snapshot;
+}
+
+static bool podcast_fetch_json(const abs_auth_snapshot_t *auth, const char *path, char **body, json_doc_t *doc, http_op_t *op) {
+	if (!auth || !auth->token[0] ||
+		!api_request_with(auth->server, auth->token, path, NULL, body, ABS_TIMEOUT_SECS, NULL, op)) return false;
+	if (http_last_truncated() || !*body || !json_parse(*body, doc)) {
+		set_error("Audiobookshelf returned invalid or oversized podcast data.");
+		return false;
+	}
+	return true;
+}
+
+int audiobookshelf_podcast_shows(const abs_auth_snapshot_t *auth, const char *library,
+	const char *search, int page, int order, audiobookshelf_item_t *out, int cap, bool *more, http_op_t *op) {
+	if (!abs_segment(library) || !out || !more || page < 0 || cap < 1 || cap > ABS_SEARCH_DISPLAY_LIMIT ||
+		(search && strnlen(search, ABS_NAME_MAX) >= ABS_NAME_MAX)) return -1;
+	*more = false;
+	bool searching = search && search[0];
+	char id[ABS_ID_MAX * 3], path[ABS_ID_MAX * 3 + ABS_NAME_MAX * 3 + 100];
+	http_url_encode(library, id, sizeof(id));
+	if (searching) {
+		char encoded[ABS_NAME_MAX * 3];
+		http_url_encode(search, encoded, sizeof(encoded));
+		snprintf(path, sizeof(path), "/api/libraries/%s/search?q=%s&limit=%d", id, encoded, cap + 1);
+	} else {
+		snprintf(path, sizeof(path), "/api/libraries/%s/items?limit=%d&page=%d&sort=%s&minified=1%s",
+			id, cap, page, order == 1 || order == -1 ? "addedAt" : "media.metadata.title",
+			order > 0 ? "&desc=1" : order < 0 ? "&desc=0" : "");
+	}
+	char *body = NULL;
+	json_doc_t doc;
+	if (!podcast_fetch_json(auth, path, &body, &doc, op)) { free(body); return -1; }
+	int root = json_root(&doc);
+	int array = json_get(&doc, root, searching ? "podcast" : "results");
+	if (array < 0 || doc.toks[array].type != JSON_ARRAY) {
+		json_free(&doc); free(body);
+		set_error("Audiobookshelf returned an invalid show list.");
+		return -1;
+	}
+	int count = json_len(&doc, array), written = 0;
+	for (int i = 0; i < count; i++) {
+		int object = json_at(&doc, array, i);
+		if (searching) object = json_get(&doc, object, "libraryItem");
+		char item_id[ABS_ID_MAX], type[24];
+		if (!abs_json_segment(&doc, object, "id", item_id)) continue;
+		if (json_obj_str(&doc, object, "mediaType", type, sizeof(type)) && strcmp(type, "podcast")) continue;
+		if (written == cap) { *more = searching; break; }
+		audiobookshelf_item_t *item = &out[written++];
+		read_item(&doc, object, item);
+		int media = json_get(&doc, object, "media");
+		json_obj_str(&doc, json_get(&doc, media, "metadata"), "author", item->author, sizeof(item->author));
+		item->tracks = (int)json_obj_long(&doc, media, "numEpisodes", -1);
+		item->unheard = -1;
+	}
+	if (!searching) *more = ((long long)page + 1) * cap < json_obj_llong(&doc, root, "total", 0);
+	json_free(&doc);
+	free(body);
+	return written;
+}
+
+void audiobookshelf_podcast_unheard(const abs_progress_page_t *snapshot, const char *owner,
+	audiobookshelf_item_t *shows, int count) {
+	if (!owner || !owner[0] || !shows || count <= 0) return;
+	if (snapshot && snapshot->doc.toks) {
+		json_doc_t doc = snapshot->doc;
+		char verified[ABS_ID_MAX];
+		int root = json_root(&doc), progress = json_get(&doc, root, "mediaProgress");
+		if (abs_json_segment(&doc, root, "id", verified) && !strcmp(verified, owner) &&
+			progress >= 0 && doc.toks[progress].type == JSON_ARRAY) {
+			for (int i = 0; i < count; i++) shows[i].unheard = shows[i].tracks;
+			for (int at = progress + 1; at < doc.count && doc.toks[at].start < doc.toks[progress].end; at++) {
+				if (doc.toks[at].parent != progress || doc.toks[at].type != JSON_OBJECT) continue;
+				char show[ABS_ID_MAX], episode[ABS_ID_MAX];
+				if (!json_obj_bool(&doc, at, "isFinished", false) || !abs_json_segment(&doc, at, "episodeId", episode) ||
+					!abs_json_segment(&doc, at, "libraryItemId", show)) continue;
+				for (int i = 0; i < count; i++) if (shows[i].unheard > 0 && !strcmp(shows[i].id, show)) {
+					shows[i].unheard--;
+					break;
+				}
+			}
+		}
+	}
+}
+
+static int episode_recent_order(const void *a, const void *b) {
+	const abs_episode_row_t *x = a, *y = b;
+	if (x->published_ms != y->published_ms) return x->published_ms > y->published_ms ? -1 : 1;
+	if (x->added_ms != y->added_ms) return x->added_ms > y->added_ms ? -1 : 1;
+	int show = strcmp(x->show_id, y->show_id);
+	return show ? show : strcmp(x->episode_id, y->episode_id);
+}
+
+// ABS recent-episodes excludes finished items server-side. Build the heard
+// view from the current user's completed episode identities instead.
+int audiobookshelf_recent_heard(const abs_auth_snapshot_t *auth, const abs_progress_page_t *snapshot, const char *owner,
+	const char *library, int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op) {
+	if (!auth || !owner || !owner[0] || !library || !out || !more || page < 0 ||
+		cap < 1 || cap > ABS_PAGE_LIMIT || page >= 4096 / cap) return -1;
+	*more = false;
+	if (!snapshot || !snapshot->doc.toks) return -1;
+	json_doc_t doc = snapshot->doc;
+	char verified[ABS_ID_MAX];
+	int root = json_root(&doc), progress = json_get(&doc, root, "mediaProgress");
+	int kept = 0, keep = (page + 1) * cap;
+	int seen = 0;
+	struct { char id[ABS_ID_MAX]; bool belongs; } shows[ABS_PAGE_LIMIT];
+	abs_episode_row_t *rows = calloc((size_t)keep, sizeof(*rows));
+	abs_episode_t *episode = calloc(1, sizeof(*episode));
+	bool ok = rows && episode && abs_json_segment(&doc, root, "id", verified) && !strcmp(owner, verified) &&
+		progress >= 0 && doc.toks[progress].type == JSON_ARRAY;
+	for (int at = progress + 1; ok && at < doc.count && doc.toks[at].start < doc.toks[progress].end; at++) {
+		if (http_op_cancelled(op)) { ok = false; break; }
+		if (doc.toks[at].parent != progress || doc.toks[at].type != JSON_OBJECT ||
+			!json_obj_bool(&doc, at, "isFinished", false)) continue;
+		abs_episode_row_t row = {.finished = true};
+		if (!abs_json_segment(&doc, at, "episodeId", row.episode_id) ||
+			!abs_json_segment(&doc, at, "libraryItemId", row.show_id)) continue;
+		int match = 0;
+		while (match < seen && strcmp(shows[match].id, row.show_id)) match++;
+		bool belongs = match < seen && shows[match].belongs;
+		if (match == seen) {
+			char encoded[ABS_ID_MAX * 3], path[sizeof(encoded) + 16];
+			http_url_encode(row.show_id, encoded, sizeof(encoded));
+			snprintf(path, sizeof(path), "/api/items/%s", encoded);
+			char *show_body = NULL;
+			json_doc_t show_doc;
+			if (api_request_with(auth->server, auth->token, path, NULL, &show_body, 10, NULL, op) &&
+				!http_last_truncated() && show_body && json_parse(show_body, &show_doc)) {
+				char id[ABS_ID_MAX], type[24], parent[ABS_ID_MAX];
+				int item = json_root(&show_doc);
+				belongs = abs_json_segment(&show_doc, item, "id", id) && !strcmp(id, row.show_id) &&
+					abs_json_segment(&show_doc, item, "libraryId", parent) && !strcmp(parent, library) &&
+					json_obj_str(&show_doc, item, "mediaType", type, sizeof(type)) && !strcmp(type, "podcast");
+				json_free(&show_doc);
+			}
+			free(show_body);
+			if (seen < ABS_PAGE_LIMIT) {
+				strcpy(shows[seen].id, row.show_id);
+				shows[seen++].belongs = belongs;
+			}
+		}
+		if (!belongs || !audiobookshelf_episode(auth, row.show_id, row.episode_id, episode, op)) continue;
+		row.published_ms = episode->published_ms;
+		row.duration = episode->track.duration;
+		strcpy(row.title, episode->title);
+		int slot = kept;
+		if (kept < keep) kept++;
+		else {
+			*more = true;
+			if (episode_recent_order(&row, &rows[kept - 1]) >= 0) continue;
+			slot--;
+		}
+		while (slot > 0 && episode_recent_order(&row, &rows[slot - 1]) < 0) { rows[slot] = rows[slot - 1]; slot--; }
+		rows[slot] = row;
+	}
+	int offset = page * cap, count = kept > offset ? kept - offset : 0;
+	if (ok && count > 0) memcpy(out, rows + offset, (size_t)count * sizeof(*out));
+	free(episode);
+	free(rows);
+	return ok ? count : -1;
+}
+
+int audiobookshelf_latest_episodes(const abs_auth_snapshot_t *auth, const char *library,
+	int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op) {
+	if (!abs_segment(library) || !out || !more || page < 0 || cap < 1 || cap > ABS_PAGE_LIMIT) return -1;
+	*more = false;
+	char id[ABS_ID_MAX * 3], path[ABS_ID_MAX * 3 + 80];
+	http_url_encode(library, id, sizeof(id));
+	// Split a truncated logical page into equal server pages while preserving its offset.
+	for (int split = 1; split <= 4; split *= 2) {
+		if (cap % split || page > (INT_MAX - split + 1) / split) break;
+		int limit = cap / split, written = 0;
+		bool oversized = false;
+		for (int part = 0; part < split; part++) {
+			snprintf(path, sizeof(path), "/api/libraries/%s/recent-episodes?limit=%d&page=%d", id, limit, page * split + part);
+			char *body = NULL;
+			json_doc_t doc;
+			if (!podcast_fetch_json(auth, path, &body, &doc, op)) {
+				oversized = body && http_last_truncated();
+				free(body);
+				if (oversized) break;
+				return -1;
+			}
+			int array = json_get(&doc, json_root(&doc), "episodes");
+			int count = json_len(&doc, array);
+			if (array < 0 || doc.toks[array].type != JSON_ARRAY || count > limit) {
+				json_free(&doc); free(body);
+				set_error("Audiobookshelf returned an invalid episode list.");
+				return -1;
+			}
+			for (int i = 0; i < count; i++)
+				if (read_episode_row(&doc, json_at(&doc, array, i), &out[written])) written++;
+			json_free(&doc);
+			free(body);
+			if (count < limit) return written;
+		}
+		if (!oversized) { *more = true; return written; }
+	}
+	return -1;
+}
+
+typedef struct {
+	http_stream_t *stream;
+	http_op_t *op;
+	long long left;
+} show_stream_t;
+
+static int read_show_bytes(void *user, void *buf, int cap) {
+	show_stream_t *s = user;
+	if (http_op_cancelled(s->op)) return -1;
+	if (s->left == 0) return 0;
+	if (s->left > 0 && s->left < cap) cap = (int)s->left;
+	int got = http_stream_read_op(s->stream, buf, cap, s->op);
+	if (s->left > 0) {
+		if (got <= 0) return -1;
+		s->left -= got;
+	}
+	return got;
+}
+
+int audiobookshelf_show_episodes(const abs_auth_snapshot_t *auth, const char *show,
+	http_op_t *op, abs_episode_row_t **out, int *status_out) {
+	if (!out) return -1;
+	*out = NULL;
+	if (status_out) *status_out = 0;
+	if (!auth || !auth->token[0] || !abs_segment(show)) return -1;
+	char encoded[ABS_ID_MAX * 3], url[ABS_URL_MAX], headers[ABS_TOKEN_MAX + 64];
+	http_url_encode(show, encoded, sizeof(encoded));
+	if ((size_t)snprintf(url, sizeof(url), "%s/api/items/%s?expanded=1", auth->server, encoded) >= sizeof(url))
+		return -1;
+	snprintf(headers, sizeof(headers), "Authorization: Bearer %s\r\nAccept: application/json\r\n", auth->token);
+	http_stream_t stream;
+	int status = 0, count = -1;
+	if (http_stream_open_ex_op(&stream, url, headers, ABS_TIMEOUT_SECS, op, &status)) {
+		show_stream_t input = {.stream = &stream, .op = op,
+			.left = stream.content_length > 0 ? stream.content_length : -1};
+		count = abs_show_read(read_show_bytes, &input, show, out);
+		http_stream_close(&stream);
+		if (count < 0) set_error("Audiobookshelf returned invalid or oversized show data.");
+	} else if (status >= 400) error_from_response(status, NULL);
+	else set_error("Could not load this Audiobookshelf show.");
+	memset(headers, 0, sizeof(headers));
+	if (status_out) *status_out = status;
+	return count;
+}
+
 static int abs_read_items_page(const char *body, audiobookshelf_item_t *out, int max,
 							   int *total_out, const char *invalid_error) {
 	json_doc_t doc;
@@ -1065,6 +1854,41 @@ static int abs_read_items_page(const char *body, audiobookshelf_item_t *out, int
 	for (int i = 0; i < count; i++) read_item(&doc, json_at(&doc, results, i), &out[i]);
 	json_free(&doc);
 	return count;
+}
+
+bool audiobookshelf_home(const abs_auth_snapshot_t *auth, const char *library,
+		audiobookshelf_item_t items[2][ABS_HOME_PER_SHELF], int counts[2]) {
+	counts[0] = counts[1] = 0;
+	if (!auth || !library || !library[0] || strlen(library) >= ABS_ID_MAX) return false;
+	char encoded[ABS_ID_MAX * 3], path[ABS_ID_MAX * 3 + 48];
+	http_url_encode(library, encoded, sizeof(encoded));
+	snprintf(path, sizeof(path), "/api/libraries/%s/personalized?limit=%d", encoded, ABS_HOME_PER_SHELF);
+	char *body = NULL;
+	bool ok = api_request_with(auth->server, auth->token, path, NULL, &body, ABS_TIMEOUT_SECS, NULL, NULL);
+	json_doc_t doc;
+	if (!ok || !body || !json_parse(body, &doc)) {
+		free(body);
+		return false;
+	}
+	int root = json_root(&doc);
+	for (int i = 0; i < json_len(&doc, root); i++) {
+		int shelf = json_at(&doc, root, i);
+		char id[32], type[16];
+		json_obj_str(&doc, shelf, "id", id, sizeof(id));
+		json_obj_str(&doc, shelf, "type", type, sizeof(type));
+		if (strcmp(type, "book")) continue;
+		int row = !strcmp(id, "continue-listening") ? 0 : !strcmp(id, "continue-series") ? 1 : -1;
+		if (row < 0) continue;
+		int group = json_get(&doc, shelf, "entities");
+		for (int j = 0; j < json_len(&doc, group) && counts[row] < ABS_HOME_PER_SHELF; j++) {
+			audiobookshelf_item_t *item = &items[row][counts[row]];
+			read_item(&doc, json_at(&doc, group, j), item);
+			if (item->id[0]) counts[row]++;
+		}
+	}
+	json_free(&doc);
+	free(body);
+	return true;
 }
 
 int audiobookshelf_libraries(audiobookshelf_library_t *out, int max) {
@@ -1090,15 +1914,17 @@ int audiobookshelf_libraries(audiobookshelf_library_t *out, int max) {
 	}
 	int libraries = json_get(&doc, json_root(&doc), "libraries");
 	int count = json_len(&doc, libraries);
-	if (count > max) count = max;
 	int written = 0;
-	for (int i = 0; i < count; i++) {
+	for (int i = 0; i < count && written < max; i++) {
 		int object = json_at(&doc, libraries, i);
 		audiobookshelf_library_t entry = {0};
-		json_obj_str(&doc, object, "id", entry.id, sizeof(entry.id));
+		if (!abs_json_segment(&doc, object, "id", entry.id)) continue;
 		json_obj_str(&doc, object, "name", entry.name, sizeof(entry.name));
-		json_obj_str(&doc, object, "mediaType", entry.media_type, sizeof(entry.media_type));
-		if (entry.id[0] && (!entry.media_type[0] || strcmp(entry.media_type, "book") == 0)) out[written++] = entry;
+		int type = json_get(&doc, object, "mediaType");
+		if (type < 0) snprintf(entry.media_type, sizeof(entry.media_type), "book");
+		else if (!json_str(&doc, type, entry.media_type, sizeof(entry.media_type))) continue;
+		if (entry.id[0] && (!strcmp(entry.media_type, "book") || !strcmp(entry.media_type, "podcast")))
+			out[written++] = entry;
 	}
 	json_free(&doc);
 	free(body);
@@ -1163,6 +1989,7 @@ static bool abs_b64_encode(const char *in, size_t len, char *out, size_t size) {
 // out-of-range input.
 static const char *abs_filter_prefix(abs_browse_filter_t group) {
 	switch (group) {
+	case ABS_FILTER_PROGRESS: return "progress";
 	case ABS_FILTER_AUTHOR: return "authors";
 	case ABS_FILTER_SERIES: return "series";
 	case ABS_FILTER_GENRE: return "genres";
@@ -1195,6 +2022,7 @@ bool abs_browse_query_build_filter(abs_browse_filter_t group, const char *value,
 	out[0] = '\0';
 	const char *prefix = value ? abs_filter_prefix(group) : NULL;
 	if (!prefix || !value[0]) return false;
+	if (group == ABS_FILTER_PROGRESS && strcmp(value, "audio-in-progress") != 0) return false;
 	char encoded[(ABS_NAME_MAX + 2) / 3 * 4 + 1];
 	if (!abs_b64_encode(value, strlen(value), encoded, sizeof(encoded))) return false;
 	// The whole "<prefix>.<base64>" value is URL-encoded (§10.1). Compute the
@@ -1239,6 +2067,7 @@ bool abs_browse_query_init(abs_browse_query_t *query, const char *library_id,
 		char empty = '\0';
 		const char *value = group_value ? group_value : &empty;
 		if (!value[0] || strlen(value) >= sizeof(query->filter_value)) return false;
+		if (group == ABS_FILTER_PROGRESS && strcmp(value, "audio-in-progress") != 0) return false;
 		snprintf(query->filter_value, sizeof(query->filter_value), "%s", value);
 	}
 	query->page = page < 0 ? 0 : page; // §10.1 pages are zero-based
@@ -1305,6 +2134,7 @@ static int group_compare(const void *a, const void *b) {
 // never an object id, so it goes into `name` alone and `id` stays empty.
 static const char *abs_group_key(abs_browse_filter_t group) {
 	switch (group) {
+	case ABS_FILTER_PROGRESS: return NULL; // fixed choice, not filterdata
 	case ABS_FILTER_AUTHOR: return "authors";
 	case ABS_FILTER_SERIES: return "series";
 	case ABS_FILTER_GENRE: return "genres";
@@ -2652,7 +3482,7 @@ bool audiobookshelf_download(const audiobookshelf_book_t *book, const char *sd_r
 // timeout. The finalize and acknowledgement-reset ops are the §8.2 steps 5–8
 // commit: sidecars, cover, resume mapping and the manifest (written LAST,
 // atomic), then the audiobookdb reset and the queue's DONE transaction —
-// books only; episode jobs are the podcast wave's documented refusals.
+// Books and episodes share transfer and recovery; each has its own manifest.
 // ---------------------------------------------------------------------------
 
 typedef struct {
@@ -2662,6 +3492,8 @@ typedef struct {
 	abs_auth_snapshot_t auth;         // the attempt's own snapshot (§8.1)
 	audiobookshelf_book_t book;       // §8.2 step 2: held for the active job
 	bool held;                        // auth+server valid between attempt steps
+	abs_episode_t episode;
+	bool is_episode;
 } abs_queue_media_t;
 
 static abs_queue_media_t queue_media;
@@ -2777,7 +3609,9 @@ void audiobookshelf_queue_auth_forget(abs_auth_snapshot_t *snapshot) {
 bool audiobookshelf_browse_credentials(abs_auth_snapshot_t *out) {
 	if (!out) return false;
 	memset(out, 0, sizeof(*out));
-
+	if (abs_profiles_snapshot_active(out) && out->token[0]) return true;
+	// Before profile migration, require the legacy pair to remain unbound.
+	abs_profiles_snapshot_wipe(out);
 	char server[ABS_SERVER_MAX], token[ABS_TOKEN_MAX];
 	if (!request_credentials_copy(NULL, server, sizeof(server), token, sizeof(token))) {
 		memset(token, 0, sizeof(token));
@@ -2788,11 +3622,10 @@ bool audiobookshelf_browse_credentials(abs_auth_snapshot_t *out) {
 	snprintf(out->token, sizeof(out->token), "%s", token);
 	memset(token, 0, sizeof(token));
 	memset(server, 0, sizeof(server));
-	// The profile id rides along for symmetry with the queue's snapshots (and
-	// stays empty with them for the §11.1 migration window; the cover fetch
-	// itself reads only the server+token pair).
-	if (!abs_profiles_active(out->profile_id, sizeof(out->profile_id))) out->profile_id[0] = '\0';
-	return true;
+	char active[ABS_PROFILE_ID_MAX];
+	if (!abs_profiles_active(active, sizeof(active))) return true;
+	abs_profiles_snapshot_wipe(out);
+	return abs_profiles_snapshot_active(out) && out->token[0];
 }
 
 static bool abs_queue_auth_acquire(void *user, const char *profile_id, const char *server,
@@ -2912,13 +3745,63 @@ static bool abs_queue_fetch_identity(void *user, const abs_download_op_ctx_t *ct
 		return false;
 	}
 
-	// Episodes arrive with the podcast wave (WS1 identity/`.abs-episode`
-	// rules): refuse them explicitly instead of downloading with book rules.
-	if (strcmp(job->kind, ABS_DL_KIND_BOOK) != 0) {
-		abs_queue_fail(stage_out, error, error_size, "metadata",
-					   "Podcast episode downloads are not wired yet.");
-		return false;
+	if (!strcmp(job->kind, ABS_DL_KIND_EPISODE)) {
+		char owner[ABS_ID_MAX];
+		if (!audiobookshelf_episode_owner(&queue_media.auth, ctx->op, owner) || strcmp(owner, job->owner_id)) {
+			abs_queue_fail(stage_out, error, error_size, "auth", "Verify the Audiobookshelf account that queued this episode.");
+			return false;
+		}
+		abs_episode_owner_remember(&queue_media.auth, owner);
+		abs_episode_t *ep = &queue_media.episode;
+		int status = 0;
+		if (!episode_with_op(&queue_media.auth, job->item_id, job->episode_id, ep, ctx->op, &status)) {
+			const char *stage = status == 401 || status == 403 ? "auth" :
+				status >= 200 && status < 500 ? "metadata" : "network";
+			abs_queue_fail(stage_out, error, error_size, stage, audiobookshelf_last_error());
+			return false;
+		}
+		char absolute[SONIX_LINKED_PATH_MAX];
+		if (!abs_episode_filename(ep, queue_plan_names[0], sizeof(queue_plan_names[0])) ||
+			!abs_episode_destination(job->server, owner, job->item_id, job->episode_id,
+			queue_media.destination, sizeof(queue_media.destination)) ||
+			!abs_episode_card_dir(queue_media.destination, absolute, sizeof(absolute))) {
+			abs_queue_fail(stage_out, error, error_size, "metadata", "Unsupported episode audio or unavailable card path.");
+			return false;
+		}
+		if (!sonix_linked_path_representable(strlen(absolute) + 1 + strlen(queue_plan_names[0]))) {
+			abs_queue_fail(stage_out, error, error_size, "metadata", "The episode path is too long for playback.");
+			return false;
+		}
+		abs_episode_manifest_t old;
+		if (abs_episode_manifest_read(absolute, &old) &&
+			(strcmp(old.server, job->server) || strcmp(old.owner, owner) || strcmp(old.show, job->item_id) ||
+			 strcmp(old.episode, job->episode_id) || strcmp(old.file, ep->file_id) || strcmp(old.audio, queue_plan_names[0]))) {
+			abs_queue_fail(stage_out, error, error_size, "metadata", "A different episode file is already on this card.");
+			return false;
+		}
+		if ((size_t)snprintf(queue_plan_urls[0], sizeof(queue_plan_urls[0]), "%s%s/download",
+			queue_media.server, ep->track.content_url) >= sizeof(queue_plan_urls[0])) {
+			abs_queue_fail(stage_out, error, error_size, "metadata", "The episode file address is too long.");
+			return false;
+		}
+		queue_plan_files[0] = (abs_download_file_req_t){.source_url = queue_plan_urls[0],
+			.final_name = queue_plan_names[0], .duration = ep->track.duration, .expected_size = ep->track.size};
+		queue_media.job_id = ctx->job_id;
+		queue_media.is_episode = true;
+		*plan = (abs_download_plan_t){.destination = queue_media.destination, .files = queue_plan_files,
+			.file_count = 1, .remote_progress = -1};
+		abs_episode_manifest_t id = {.duration = ep->track.duration};
+		strcpy(id.server, queue_media.server); strcpy(id.owner, owner);
+		strcpy(id.show, ep->show_id); strcpy(id.episode, ep->episode_id);
+		abs_remote_progress_t remote;
+		if (episode_progress_read(&queue_media.auth, &id, &remote, &id.duration, ctx->op, 10) && remote.exists) {
+			plan->remote_progress = remote.seconds;
+			plan->remote_finished = remote.finished;
+			plan->remote_updated_ms = remote.updated_ms;
+		}
+		return !http_op_cancelled(ctx->op);
 	}
+	if (strcmp(job->kind, ABS_DL_KIND_BOOK) != 0) return false;
 
 	char id[ABS_ID_MAX * 3];
 	http_url_encode(job->item_id, id, sizeof(id));
@@ -3206,6 +4089,14 @@ static bool abs_queue_file_transfer(void *user, const abs_download_op_ctx_t *ctx
 	}
 
 	struct stat existing;
+	if (queue_media.is_episode) {
+		char checked[SONIX_LINKED_PATH_MAX];
+		if (!abs_episode_card_dir(queue_media.destination, checked, sizeof(checked)) ||
+			(lstat(final_path, &existing) == 0 && !S_ISREG(existing.st_mode))) {
+			abs_queue_fail(stage_out, error, error_size, "write", "The episode destination is not a regular card file.");
+			return false;
+		}
+	}
 	if (stat(final_path, &existing) == 0 && S_ISREG(existing.st_mode) && existing.st_size > 0) {
 		if (file->expected_size >= 0 && (long long)existing.st_size != file->expected_size) {
 			// §8.2 file rules: an existing file of the wrong size is a path
@@ -3252,10 +4143,16 @@ static bool abs_queue_file_transfer(void *user, const abs_download_op_ctx_t *ctx
 	snprintf(headers, sizeof(headers), "Authorization: Bearer %s\r\n", queue_media.auth.token);
 	http_stream_t stream;
 	int open_status = 0;
+	if (ctx->op) ctx->op->same_origin_only = queue_media.is_episode;
 	bool opened = http_stream_open_ex_op(&stream, file->source_url, headers, ABS_TIMEOUT_SECS, ctx->op,
 										 &open_status);
+	if (ctx->op) ctx->op->same_origin_only = false;
 	memset(headers, 0, sizeof(headers));
 	if (!opened) {
+		if (queue_media.is_episode && open_status == 403) {
+			abs_queue_fail(stage_out, error, error_size, "auth", "This account cannot download the episode.");
+			return false;
+		}
 		if (open_status == 401 || open_status == 403) {
 			// Line 1180: the file-level twin of the fetch mapping — this
 			// job's token was refused mid-attempt; permanent auth failure,
@@ -3278,7 +4175,19 @@ static bool abs_queue_file_transfer(void *user, const abs_download_op_ctx_t *ctx
 					   why && why[0] ? why : "The audiobook file could not be downloaded.");
 		return false;
 	}
-	FILE *f = fopen(part_path, "wb");
+	FILE *f;
+	if (queue_media.is_episode) {
+		if (!strncasecmp(stream.content_type, "text/", 5) ||
+			!strncasecmp(stream.content_type, "application/json", 16) || stream.icy_metaint) {
+			http_stream_close(&stream);
+			abs_queue_fail(stage_out, error, error_size, "metadata", "The episode response was not audio.");
+			return false;
+		}
+		int fd = open(part_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK, 0600);
+		struct stat part_stat;
+		f = fd < 0 || fstat(fd, &part_stat) != 0 || !S_ISREG(part_stat.st_mode) ? NULL : fdopen(fd, "wb");
+		if (fd >= 0 && !f) close(fd);
+	} else f = fopen(part_path, "wb");
 	if (!f) {
 		const char *message = errno == ENOSPC ? "The SD card is full."
 											  : "The audiobook file could not be written.";
@@ -3348,6 +4257,8 @@ static bool abs_queue_file_transfer(void *user, const abs_download_op_ctx_t *ctx
 	// Publish the tail exactly once more: the stop and every failure still
 	// leaves its (coalesced) byte count in the mirror for the ack step.
 	abs_download_op_progress(ctx, done, total);
+	if (queue_media.is_episode && !stopped && !io_failed && !disk_failed &&
+		(fflush(f) != 0 || fsync(fileno(f)) != 0)) disk_failed = true;
 	bool closed = fclose(f) == 0;
 	http_stream_close(&stream);
 	if (!closed) {
@@ -3546,6 +4457,70 @@ static void abs_queue_resume_from_rows(const abs_download_job_t *job, const abs_
 	resume_out->resume_seconds = relative;
 }
 
+static bool episode_manifest_matches(const abs_download_job_t *job, const abs_download_file_t *file,
+	const char *folder) {
+	abs_episode_manifest_t m;
+	return abs_episode_manifest_read(folder, &m) && !strcmp(m.server, job->server) &&
+		!strcmp(m.owner, job->owner_id) && !strcmp(m.show, job->item_id) && !strcmp(m.episode, job->episode_id) &&
+		!strcmp(m.audio, file->final_name) && m.bytes == file->final_size;
+}
+
+void audiobookshelf_episode_show_title(const abs_auth_snapshot_t *auth, const char *show, http_op_t *op,
+	char title[ABS_NAME_MAX]) {
+	title[0] = '\0';
+	if (!auth || !auth->token[0] || !abs_segment(show)) return;
+	char encoded[ABS_ID_MAX * 3], url[ABS_URL_MAX], headers[ABS_TOKEN_MAX + 64];
+	http_url_encode(show, encoded, sizeof(encoded));
+	if ((size_t)snprintf(url, sizeof(url), "%s/api/items/%s", auth->server, encoded) >= sizeof(url)) return;
+	snprintf(headers, sizeof(headers), "Authorization: Bearer %s\r\nAccept: application/json\r\n", auth->token);
+	http_stream_t stream;
+	if (http_stream_open_ex_op(&stream, url, headers, 10, op, NULL)) {
+		show_stream_t input = {.stream = &stream, .op = op,
+			.left = stream.content_length > 0 ? stream.content_length : -1};
+		abs_show_read_title(read_show_bytes, &input, show, title);
+		http_stream_close(&stream);
+	}
+	memset(headers, 0, sizeof(headers));
+}
+
+static bool finalize_episode(const abs_download_op_ctx_t *ctx, const abs_download_job_t *job,
+	const abs_download_file_t *files, int count,
+	const char **stage_out, char *error, size_t error_size) {
+	char folder[SONIX_LINKED_PATH_MAX];
+	if (count != 1 || strcmp(job->destination, queue_media.destination) ||
+		!abs_episode_card_dir(job->destination, folder, sizeof(folder)) ||
+		strcmp(files[0].final_name, queue_plan_names[0]) || strcmp(files[0].source_url, queue_plan_urls[0])) {
+		abs_queue_fail(stage_out, error, error_size, "manifest", "The episode changed before the download completed.");
+		return false;
+	}
+	if (episode_manifest_matches(job, files, folder)) return true;
+	char audio[SONIX_LINKED_SIDECAR_PATH_MAX];
+	int n = snprintf(audio, sizeof(audio), "%s/%s", folder, files[0].final_name);
+	double decoded_duration = 0;
+	if (n < 0 || (size_t)n >= sizeof(audio) || !local_file_duration(audio, &decoded_duration)) {
+		abs_queue_fail(stage_out, error, error_size, "metadata", "The downloaded episode is not playable audio.");
+		return false;
+	}
+	abs_episode_manifest_t m = {.bytes = files[0].final_size, .duration = decoded_duration};
+	snprintf(m.server, sizeof(m.server), "%s", job->server);
+	memcpy(m.owner, job->owner_id, strlen(job->owner_id) + 1);
+	snprintf(m.show, sizeof(m.show), "%s", queue_media.episode.show_id);
+	snprintf(m.episode, sizeof(m.episode), "%s", queue_media.episode.episode_id);
+	snprintf(m.file, sizeof(m.file), "%s", queue_media.episode.file_id);
+	snprintf(m.audio, sizeof(m.audio), "%.31s", files[0].final_name);
+	snprintf(m.title, sizeof(m.title), "%s", queue_media.episode.title);
+	for (char *p = m.title; *p; p++) if (*p == '\r' || *p == '\n') *p = ' ';
+	m.published_ms = queue_media.episode.published_ms;
+	audiobookshelf_episode_show_title(&queue_media.auth, m.show, ctx->op, m.show_title);
+	(void)abs_cover_download_episode(&queue_media.auth, m.show, folder, ctx->cancel, ctx->op);
+	if (abs_download_op_cancelled(ctx->cancel) || http_op_cancelled(ctx->op)) return false;
+	if (!abs_episode_manifest_commit(folder, &m)) {
+		abs_queue_fail(stage_out, error, error_size, "manifest", "Could not publish the downloaded episode on the card.");
+		return false;
+	}
+	return true;
+}
+
 // §8.2 steps 5–7 for an attempt that holds the expanded book (the normal
 // finalize window): sidecars, cover, the resume mapping and — LAST — the
 // manifest, so a manifest's existence proves the sidecar phase completed.
@@ -3561,11 +4536,9 @@ static bool abs_queue_finalize_full(const abs_download_op_ctx_t *ctx, const abs_
 		*stage_out = "auth";
 		return false;
 	}
-	if (strcmp(job->kind, ABS_DL_KIND_BOOK) != 0) {
-		abs_queue_fail(stage_out, error, error_size, "metadata",
-					   "Podcast episode downloads are not wired yet.");
-		return false;
-	}
+	if (!strcmp(job->kind, ABS_DL_KIND_EPISODE))
+		return finalize_episode(ctx, job, files, file_count, stage_out, error, error_size);
+	if (strcmp(job->kind, ABS_DL_KIND_BOOK) != 0) return false;
 	audiobookshelf_book_t *book = &queue_media.book;
 	if (!queue_media.destination[0] || strcmp(queue_media.destination, job->destination) != 0 ||
 		book->track_count != file_count) {
@@ -3737,11 +4710,11 @@ static bool abs_queue_finalize_reconcile(const abs_download_op_ctx_t *ctx, const
 										 abs_download_resume_t *resume_out, const char **stage_out,
 										 char *error, size_t error_size) {
 	*stage_out = "manifest";
-	if (strcmp(job->kind, ABS_DL_KIND_BOOK) != 0) {
-		abs_queue_fail(stage_out, error, error_size, "metadata",
-					   "Podcast episode downloads are not wired yet.");
-		return false;
-	}
+	if (!strcmp(job->kind, ABS_DL_KIND_EPISODE)) {
+		char folder[SONIX_LINKED_PATH_MAX];
+		if (file_count == 1 && abs_episode_card_dir(job->destination, folder, sizeof(folder)) &&
+			episode_manifest_matches(job, files, folder)) return true;
+	} else if (strcmp(job->kind, ABS_DL_KIND_BOOK) != 0) return false;
 	if (!job->destination[0]) {
 		abs_queue_fail(stage_out, error, error_size, "manifest",
 					   "The interrupted download has no destination on the card.");
@@ -3859,8 +4832,7 @@ static bool abs_queue_finalize(void *user, const abs_download_op_ctx_t *ctx,
 // absolute folder path the scanner keys AUDIOBOOK_ABS_SYNC rows by — exactly
 // like the legacy download's commit reset. The delete is idempotent, which is
 // what makes repeating it after a crash-before-flag-commit safe (§8.2 line
-// 540). Episodes are the podcast wave's: the slot stays a documented refusal
-// (and episode jobs never reach finalize in 0.6.0 anyway).
+// 540). Episodes retain their canonical progress when audio is replaced.
 static bool abs_queue_ack_reset(void *user, const abs_download_job_t *job, char *error,
 								size_t error_size) {
 	(void)user;
@@ -3869,10 +4841,8 @@ static bool abs_queue_ack_reset(void *user, const abs_download_job_t *job, char 
 		return false;
 	}
 	error[0] = '\0';
-	if (strcmp(job->kind, ABS_DL_KIND_BOOK) != 0) {
-		snprintf(error, error_size, "%s", "The episode acknowledgement reset is wired with the podcast wave.");
-		return false;
-	}
+	if (!strcmp(job->kind, ABS_DL_KIND_EPISODE)) return true;
+	if (strcmp(job->kind, ABS_DL_KIND_BOOK) != 0) return false;
 	char dest_abs[SONIX_LINKED_PATH_MAX];
 	if (!abs_download_card_path(job->destination, dest_abs, sizeof(dest_abs))) {
 		snprintf(error, error_size, "%s", "The SD card for downloads is not available.");
@@ -3908,10 +4878,23 @@ static bool abs_queue_import_resume(void *user, const abs_download_job_t *job,
 		return false;
 	}
 	error[0] = '\0';
-	if (strcmp(job->kind, ABS_DL_KIND_BOOK) != 0) {
-		snprintf(error, error_size, "%s", "Episode resume imports are wired with the podcast wave.");
-		return false;
+	if (!strcmp(job->kind, ABS_DL_KIND_EPISODE)) {
+		if (job->remote_progress < 0) return true;
+		char folder[SONIX_LINKED_PATH_MAX];
+		abs_episode_manifest_t id;
+		if (!abs_episode_card_dir(job->destination, folder, sizeof(folder)) || !abs_episode_manifest_read(folder, &id) ||
+			strcmp(id.server, job->server) || strcmp(id.owner, job->owner_id) ||
+			strcmp(id.show, job->item_id) || strcmp(id.episode, job->episode_id)) return false;
+		abs_episode_checkpoint_t base = {.identity = id};
+		unsigned generation;
+		if (audiobookdb_episode_get(&id, &base, &generation) &&
+			(base.dirty || base.updated_ms >= job->remote_updated_ms)) return true;
+		abs_episode_checkpoint_t value = {.identity = id, .seconds = fmin(job->remote_progress, id.duration),
+			.duration = id.duration, .updated_ms = job->remote_updated_ms > 0 ? job->remote_updated_ms : 0,
+			.finished = job->remote_finished};
+		return audiobookdb_episode_apply(generation, &base, &value);
 	}
+	if (strcmp(job->kind, ABS_DL_KIND_BOOK) != 0) return false;
 	if (!job->destination[0] || !job->resume_file[0] || job->resume_seconds < 0) {
 		snprintf(error, error_size, "%s", "The downloaded book carries no resume position to import.");
 		return false;

@@ -44,6 +44,7 @@ static const sysinfo_model_t MODELS[] = {
 		.tap_wake = false,
 		.one_flank = true,
 		.media_keys_swapped = false,
+		.podcast_forward_seek = true,
 	},
 };
 
@@ -188,6 +189,10 @@ const sysinfo_model_t *sysinfo_model_by_panel(int width, int height) {
 // ---------------------------------------------------------------------------
 // space on the card
 // ---------------------------------------------------------------------------
+
+bool sysinfo_sd_space_low(const sysinfo_storage_t *usage) {
+	return usage->present && usage->total && usage->free <= usage->total / 20;
+}
 
 bool sysinfo_sd_usage(sysinfo_storage_t *out) {
 	if (!out) {

@@ -26,6 +26,8 @@ void player_refresh_artist(void);
 
 // Reads the lyrics of `path` again, once an .lrc has been saved beside it, and
 // brings their page in when it is the file playing.
+bool player_lyrics_available(void);
+void player_lyrics_open(void);
 void player_lyrics_reload(const char *path);
 
 // The "4/12" under the progress bar: the place in the queue as the screen shows
@@ -92,6 +94,8 @@ void player_output_unplugged(const char *what);
 void player_key_play_pause(void);
 void player_key_next(void);
 void player_key_prev(void);
+// Returns false for other media so the key can keep its normal action.
+bool player_key_seek_podcast(bool forward);
 
 // What the player's on-screen prev/next buttons do: seconds-sized skips on an
 // audiobook or podcast, previous/next track otherwise. The control centre

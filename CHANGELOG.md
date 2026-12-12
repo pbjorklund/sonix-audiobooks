@@ -2,6 +2,105 @@
 
 All entries here are specific to Sonix Audiobooks. The project also inherits ongoing work from [Sonix Player](https://github.com/Tartarus6/sonix-player); upstream changes are not repeated line-by-line here.
 
+## Sonix Audiobooks 1.3.1.33 (2026-12-12)
+
+### Remove unfavourited albums from the SD card
+
+Connect to Wi-Fi and open **TIDAL → Favourite albums → ⋮ → Remove unfavourited albums**. Sonix checks the full online list, then shows the number of downloaded tracks it can remove. Choose **Cancel** to keep everything or **Delete** to permanently remove those tracks from the card. This does not change your TIDAL account.
+
+- Only albums Sonix previously recorded as favourites for this account and country on this card qualify. An older download without that history stays on the card. Running the check also records current favourites for future comparisons.
+- Linked personal files and playlist-only downloads stay on the card. The separate **Delete album files** command still has different rules and can delete linked music.
+- Stop playback and let downloads finish first. Sonix checks the list and card again after confirmation. It stops if it cannot verify the list or if the selection changes. The check supports up to 5,000 favourites and 5,000 candidate tracks. Deletion works one track at a time, so a card error can leave a partly removed album.
+- The new menu and confirmation are available in all 12 player languages.
+- The cleanup reads favourites oldest first to avoid overlapping pages observed in newest-first results. Browsing still shows the newest albums first. Sonix refuses to delete files if TIDAL returns duplicate IDs or incomplete pages.
+
+### Faster browsing
+
+- **TIDAL Downloads:** Artists, albums, tracks and download badges share a sorted index. Sonix builds it during the existing startup scan instead of repeatedly opening the same files on the card. It skips unnecessary file checks on cards without older loose downloads.
+- **TIDAL discovery:** New releases, Most streamed and Recommended can display recently viewed results immediately while checking for updates in the background. Each list has a separate cache for the signed-in account.
+- **Audiobookshelf books:** Shelves appear before missing covers finish loading. Artwork updates keep your scroll position.
+- **Audiobookshelf podcasts:** Shows and Latest episodes reuse account and listening progress data within each request. Lists appear before routine played-file cleanup. Downloaded shows do fewer card and database reads, scrolling avoids redundant row updates, and episode details can use cached show artwork. Now Playing also uses that artwork when a streamed episode has no full-size cover.
+
+### Known limits
+
+The first visit to a large remote podcast show can still take several seconds. Some podcast covers farther down a list may still show the microphone icon. This release does not fix that artwork issue.
+
+## Sonix Audiobooks 1.3.1.30 (2026-12-12)
+
+- **Audiobookshelf audiobooks:** Choose **⋮ → Refresh** on the library home, book list, or search results. The current view stays in place if the request fails.
+- **Audiobookshelf podcasts:** Clear queued podcast downloads without deleting downloaded episodes or listening progress.
+- **TIDAL Downloads:** Cached lists and album matching reuse more on-card data. **Delete album files** asks before deleting audio files, including linked music files.
+- **SD card:** The file browser and download views calculate folder sizes in the background.
+
+## Sonix Audiobooks 1.3.1.29 (2026-12-11)
+
+- **Audiobookshelf Podcast Downloads:** Open the top-right menu and choose **Remove played downloads** to remove heard episodes from all shows on the device. Sonix asks for confirmation, keeps listening progress, and leaves unheard episodes on the card.
+
+## Sonix Audiobooks 1.3.1.28 (2026-12-11)
+
+- **Podcast Downloads:** Opening the show list no longer checks every episode on the card. Opening an individual show still lists its downloaded episodes.
+- **Audiobookshelf podcasts:** Use **Refresh** on the Podcasts home screen to sync heard status. Completed or marked-heard episodes can free their SD copies without losing listening progress. **Remove played downloads** is still available.
+- **Book downloads:** **Manage book files** opens the on-card Audiobookshelf directory. Choose **Next** on a queued transfer to move it to the front without interrupting the active transfer.
+- **SD card:** The player warns at 5% free space or less.
+
+## Sonix Audiobooks 1.3.1.27 (2026-12-10)
+
+- **TIDAL:** Favourite albums use a cover size available for more albums, even when the music isn't downloaded. Returning to the cached Artists or Tracks list in Downloads keeps the correct title.
+- **Audiobookshelf:** Reopening lists reuses cached results. Bulk episode actions, matching local audiobooks, and download progress handling have been updated.
+- **Streaming artwork:** Cached covers can load while another cover is still downloading.
+
+## Sonix Audiobooks 1.3.1.26 (2026-12-02)
+
+- **TIDAL:** Favourite albums and Saved for later reopen without contacting TIDAL. Use **Refresh** in the list menu for changes made on another device. Sonix remembers albums on the card between sessions and updates download badges without rereading every track's tags.
+
+## Sonix Audiobooks 1.3.1.25 (2026-11-28)
+
+- **TIDAL:** Choose **Download all albums** from the menu in **Favourite albums** or **Saved for later**. After confirmation, the player queues missing tracks, including from albums beyond the visible page. Existing downloads stay at their current quality.
+
+## Sonix Audiobooks 1.3.1.24 (2026-11-28)
+
+- **Podcast Downloads:** Open a downloaded Audiobookshelf show to combine the Unplayed, Started, and Finished filters offline. **Remove played downloads** deletes only local copies of finished episodes after confirmation, without resetting listening progress. Completed transfers no longer appear in the podcast transfer queue.
+- **Larger queues:** Audiobookshelf and TIDAL no longer have fixed limits on the number of queued downloads. TIDAL fetches every page of an album or playlist when you queue it.
+- **Download progress:** Audiobookshelf episode details show live progress without leaving the episode page.
+- **Less background work:** Streaming pages do fewer repeated checks and redraws during downloads and playback.
+
+## Sonix Audiobooks 1.3.1.19 (2026-11-28)
+
+- **Audiobookshelf podcasts:** A finished episode now shows as heard when you go back from Now Playing. It drops out of **To hear** without reloading the list.
+
+## Sonix Audiobooks 1.3.1.18 (2026-11-27)
+
+- **Podcast speed:** Changing an episode's playback speed saves it for that show, not for every podcast. The preference applies to streamed and downloaded Audiobookshelf episodes and to native podcast feeds, and survives a restart. Audiobook speed is unchanged.
+
+## Sonix Audiobooks 1.3.1.17 (2026-11-27)
+
+- **Home:** Open TIDAL and Audiobookshelf directly from the start screen. Wireless and local Audiobooks are under **More**. The **Streaming** menu still has all its sources.
+
+## Sonix Audiobooks 1.3.1.16 (2026-11-27)
+
+- **TIDAL playback:** Tapping a track shows **Loading…** immediately and ignores other track taps until the selected track is ready or an error is shown. A failed start leaves the album open so you can retry.
+
+## Sonix Audiobooks 1.3.1.14 (2026-11-27)
+
+- **TIDAL lyrics:** Open **Lyrics** from the Now Playing menu or swipe left across the cover. Timed lyrics highlight and follow the current line. Tap a line to seek. Plain lyrics stay readable, and saved lyrics work offline.
+- **Single-ear audio:** Add the button in Control Center settings. Tap to cycle from both ears to left-ear mono, right-ear mono, and back. Both channels are mixed into the selected ear without changing saved mono or balance settings. Bit-perfect and DSD playback are excluded.
+- **TIDAL playlist downloads:** Playlist tracks share one copy instead of creating separate one-track album folders. Downloading the album at the same quality can move a playlist copy into the album without downloading the audio again. Existing album files and linked imports are reused.
+
+## Sonix Audiobooks 1.3.1.8 (2026-11-26)
+
+- **Audiobookshelf resume:** Starting a downloaded episode or linked audiobook checks the server for a newer listening position. If the server is unreachable, playback uses the position saved on the R1. Browsing Downloads still works without a network request.
+- **Play next on large podcast shows:** The player looks up saved progress in one pass and checks the SD card only for visible rows. Oldest and Newest start playback before adding the selected and following episodes to the download queue.
+
+## Sonix Audiobooks 1.3.1.6 (2026-11-25)
+
+First release on the fork's update channel for the original HiBy R1.
+
+- **Offline Downloads:** Browse Audiobookshelf and TIDAL downloads from the SD card. Downloaded Audiobookshelf podcasts start from the saved local position, and progress sync runs separately. TIDAL's explicit Refresh can still go online.
+- **TIDAL download quality:** Downloading again at a different quality asks before replacing existing copies. A failed replacement keeps the old copy playable. Linked imports are left alone.
+- **TIDAL library:** Play downloads offline, save albums for later, and link matching files already on the card without taking ownership of them.
+- **Audiobookshelf podcasts:** Browse shows and episodes, filter by listening state, and play the oldest or newest unfinished episode. Downloaded episodes keep artwork and playback progress.
+- **Sleep timer:** Start it from Control Center or use a daily schedule in Settings.
+
 ## Sonix Audiobooks 0.6.2 - 2026-11-23
 
 - **Book detail cover:** The book cover now renders at the top of the detail page (it was previously placed below the fold and could render as a blank card until a later redraw). Fixed the cover decode completing without a repaint.

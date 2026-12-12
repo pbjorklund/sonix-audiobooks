@@ -14,6 +14,7 @@
 #include "src/gui/shell/confirm.h"
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/shell/gui.h"
+#include "src/gui/shell/folder_sizes.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/keyboard.h"
 #include "src/gui/library/imageview.h"
@@ -27,16 +28,14 @@
 #include "src/gui/shell/toast.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
+#include "src/system/core/storage_size.h"
 #include "src/system/device/system.h"
 #include "src/system/library/library.h"
 #include "src/system/playback/playlist.h"
 
 lv_obj_t *filespage_screen;
 
-// The tap a gesture ends with is not a tap. LVGL sends CLICKED to whatever the
-// finger was on when it lifted, and for a swipe-back that is the row the swipe
-// began on, so a tap handler has to ignore a click that closed a drag. Same
-// guard the browser, the media lists and the grid pages use.
+// LVGL can emit CLICKED when a swipe ends on a row.
 static bool gesture_not_tap(void) {
 	return player_sheet_drag_active() || switcher_back_drag_active() || coverflow_drag_active();
 }
@@ -49,29 +48,24 @@ static bool gesture_not_tap(void) {
 #define MAX_ENTRIES 2000
 #define PATH_MAX_LEN 640
 
-// The listing is built a screenful at a time, for the reason the chapter list
-// gives in ebookreader.c: every row is a card with a glyph and two labels, and
-// LVGL measures all of them before it can draw the first. What the reader is
-// waiting for is the first six.
-//
-// It matters more here than there, because a row also costs a stat() on the
-// card to find out how big the file is -- and a stat on a slow card, two
-// thousand times, is a folder that takes seconds to open. Built this way, it is
-// a stat for each row that is actually on screen.
+// Build rows on demand so the first screen needs only a handful of SD stat calls.
 #define ROWS_FIRST 14
 #define ROWS_MORE 14
 
 #define ROW_HEIGHT 76
 
 typedef struct {
-	char *name;	 // in the pool
-	bool dir;
+	char *name;
+	bool dir, measured;
+	uint64_t bytes;
+	lv_obj_t *size;
 } entry_t;
 
 static char root_path[PATH_MAX_LEN];  // the card, which is as far up as this goes
 static char path[PATH_MAX_LEN];		  // the folder on screen
 
 static entry_t *entries;
+static unsigned sizes_serial;
 static int entry_count;
 static int entries_built;  // how many rows are on the list
 static int skipped;		   // entries the cap left out
@@ -101,7 +95,6 @@ static keyboard_t *name_keyboard;
 static bool naming_new_folder;
 static char acting_on[NAME_MAX + 1];
 
-// ---------------------------------------------------------------------------
 // Moving and copying
 //
 // Both need a second thing the rest of the page does not: somewhere to put it.
@@ -114,7 +107,6 @@ static char acting_on[NAME_MAX + 1];
 // happens on a thread with the modal up, and the page hears about it through
 // gui_post(): the alternative is an interface frozen for a minute, which on a
 // single core is what doing it here would mean.
-// ---------------------------------------------------------------------------
 
 typedef enum {
 	OP_NONE = 0,
@@ -150,9 +142,7 @@ static char pick_path[PATH_MAX_LEN];
 
 static void rebuild(void);
 
-// ---------------------------------------------------------------------------
 // what a file is
-// ---------------------------------------------------------------------------
 
 // The glyph for a name, by its extension. The same families the transfer page
 // draws in a browser, so the card looks the same from both ends.
@@ -224,24 +214,8 @@ static bool ext_is_known(const char *name) {
 					  ext_in(ext, EXT_GAME) || ext_in(ext, EXT_BOOK));
 }
 
-// The player's own way of putting a size on screen, the same one the transfer
-// page uses.
-static void human_size(long long bytes, char *out, size_t size) {
-	if (bytes >= 1073741824LL) {
-		snprintf(out, size, "%.2f GB", (double)bytes / 1073741824.0);
-	} else if (bytes >= 1048576LL) {
-		snprintf(out, size, "%.1f MB", (double)bytes / 1048576.0);
-	} else if (bytes >= 1024LL) {
-		snprintf(out, size, "%lld KB", bytes / 1024);
-	} else {
-		snprintf(out, size, "%lld B", bytes);
-	}
-}
 
-// Joins the folder on screen with one of its entries. False when the result
-// would not fit, and then it is a refusal and not a shortened path: everything
-// here acts on what this builds, and a truncated path names a different file --
-// which for the delete below would be a different file deleted.
+// Reject truncated paths so actions cannot target a different file.
 static bool child_path(const char *name, char *out, size_t size) {
 	int wrote = snprintf(out, size, "%s/%s", path, name);
 	if (wrote < 0 || (size_t)wrote >= size) {
@@ -251,9 +225,7 @@ static bool child_path(const char *name, char *out, size_t size) {
 	return true;
 }
 
-// ---------------------------------------------------------------------------
 // reading a folder
-// ---------------------------------------------------------------------------
 
 static void entries_free(void) {
 	for (int i = 0; i < entry_count; i++) {
@@ -336,9 +308,7 @@ static void read_folder(void) {
 	qsort(entries, (size_t)entry_count, sizeof(*entries), entry_cmp);
 }
 
-// ---------------------------------------------------------------------------
 // the actions
-// ---------------------------------------------------------------------------
 
 // Deletes a folder and everything in it. Written out rather than shelling out
 // to `rm -rf`: there is no shell on the device worth trusting with a path the
@@ -372,9 +342,7 @@ static bool remove_tree(const char *target) {
 	return rmdir(target) == 0 && ok;
 }
 
-// ---------------------------------------------------------------------------
 // copying
-// ---------------------------------------------------------------------------
 
 #define COPY_CHUNK (64 * 1024)
 
@@ -501,9 +469,7 @@ static bool copy_tree(const char *from, const char *to) {
 	return ok;
 }
 
-// ---------------------------------------------------------------------------
 // the thread that does it, and the way back
-// ---------------------------------------------------------------------------
 
 // Reads the two counters and moves the bar. It runs on the interface thread and
 // the worker never touches LVGL, which is the whole reason for the counters:
@@ -668,9 +634,7 @@ static void name_layer_hide(void) {
 	naming_new_folder = false;
 }
 
-// ---------------------------------------------------------------------------
 // choosing where
-// ---------------------------------------------------------------------------
 
 static void pick_rebuild(void);
 
@@ -934,9 +898,7 @@ static void name_cancel_cb(lv_event_t *e) {
 	name_layer_hide();
 }
 
-// ---------------------------------------------------------------------------
 // the rows
-// ---------------------------------------------------------------------------
 
 static void entry_menu_cb(lv_event_t *e) {
 	if (gesture_not_tap()) {
@@ -991,8 +953,36 @@ static void row_clicked_cb(lv_event_t *e) {
 	lv_obj_scroll_to_y(file_list, 0, LV_ANIM_OFF);
 }
 
+static void refresh_entry_size(entry_t *entry) {
+	if (!entry->size || !entry->measured) return;
+	char text[24];
+	storage_size_format(entry->bytes, text, sizeof(text));
+	lv_label_set_text(entry->size, text);
+	lv_obj_set_hidden(entry->size, false);
+}
+
+static void file_sizes_done(const folder_sizes_t *job) {
+	if (job->serial != sizes_serial || job->count != entry_count || lv_screen_active() != filespage_screen) return;
+	for (int i = 0; i < entry_count; i++) if (job->rows[i].measured) {
+		entries[i].measured = true;
+		entries[i].bytes = job->rows[i].bytes;
+		refresh_entry_size(&entries[i]);
+	}
+}
+
+static void measure_book_folders(void) {
+	char managed[PATH_MAX_LEN];
+	if ((size_t)snprintf(managed, sizeof(managed), "%s/Audiobooks/Audiobookshelf", root_path) >= sizeof(managed) ||
+		!path_is_within(path, managed)) return;
+	folder_sizes_t *job = folder_sizes_create(entry_count, file_sizes_done);
+	if (!job) return;
+	for (int i = 0; i < entry_count; i++) if (entries[i].dir)
+		child_path(entries[i].name, job->rows[i].path, sizeof(job->rows[i].path));
+	sizes_serial = folder_sizes_submit(job);
+}
+
 static void build_row(int index) {
-	const entry_t *entry = &entries[index];
+	entry_t *entry = &entries[index];
 
 	lv_obj_t *row = lv_btn_create(file_list);
 	lv_obj_set_size(row, lv_pct(100), ROW_HEIGHT);
@@ -1011,8 +1001,7 @@ static void build_row(int index) {
 	lv_obj_t *glyph = lv_image_create(row);
 	lv_image_set_src(glyph, glyph_for(entry));
 	lv_obj_add_style(glyph, &theme_style_icon, 0);
-	// A folder in the accent, everything else in the quiet text colour: the one
-	// thing worth telling apart at a glance is what can be entered.
+	// Accent distinguishes enterable folders.
 	lv_obj_set_style_image_recolor(glyph, entry->dir ? theme()->accent : theme()->text_secondary, 0);
 	lv_obj_set_style_image_recolor_opa(glyph, LV_OPA_COVER, 0);
 
@@ -1020,25 +1009,22 @@ static void build_row(int index) {
 	lv_label_set_text(label, entry->name);
 	lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
 	lv_obj_set_flex_grow(label, 1);
-	// One line, then dots. Without a height the label wraps instead, and a long
-	// name then grows past the fixed row it lives in.
+	// Keep long names to one line in the fixed-height row.
 	lv_obj_set_height(label, 32);
 	lv_obj_add_style(label, &theme_style_text, 0);
 	lv_obj_set_style_text_font(label, &font_ui_22, 0);
 
-	// The size, asked of the card only for the rows that are really built.
 	if (!entry->dir) {
 		char full[PATH_MAX_LEN + NAME_MAX + 2];
 		struct stat st;
-		if (child_path(entry->name, full, sizeof(full)) && stat(full, &st) == 0) {
-			char text[24];
-			human_size((long long)st.st_size, text, sizeof(text));
-			lv_obj_t *size_label = lv_label_create(row);
-			lv_label_set_text(size_label, text);
-			lv_obj_add_style(size_label, &theme_style_text_dim, 0);
-			lv_obj_set_style_text_font(size_label, &font_ui_18, 0);
-		}
+		entry->measured = child_path(entry->name, full, sizeof(full)) && stat(full, &st) == 0 && st.st_size >= 0;
+		if (entry->measured) entry->bytes = (uint64_t)st.st_size;
 	}
+	entry->size = lv_label_create(row);
+	lv_obj_add_style(entry->size, &theme_style_text_dim, 0);
+	lv_obj_set_style_text_font(entry->size, &font_ui_18, 0);
+	lv_obj_set_hidden(entry->size, true);
+	refresh_entry_size(entry);
 
 	lv_obj_t *dots = lv_btn_create(row);
 	lv_obj_set_size(dots, 44, 44);
@@ -1089,8 +1075,7 @@ static void list_scrolled_cb(lv_event_t *e) {
 
 // ---------------------------------------------------------------------------
 
-// The heading is the folder's own name, and the card's is the card's label
-// rather than the last piece of a mount point nobody chose.
+// Use the card title at its root and the folder name elsewhere.
 static void title_refresh(void) {
 	if (strcmp(path, root_path) == 0) {
 		lv_label_set_text(title_label, tr("file_explorer"));
@@ -1101,6 +1086,7 @@ static void title_refresh(void) {
 }
 
 static void rebuild(void) {
+	folder_sizes_cancel(sizes_serial);
 	rebuilding = true;
 	lv_obj_clean(file_list);
 	empty_label = NULL;
@@ -1122,11 +1108,10 @@ static void rebuild(void) {
 
 	rows_add(ROWS_FIRST);
 	rows_fill();
+	measure_book_folders();
 }
 
-// The chevron goes up a folder while there is one to go up to, and off the page
-// from the card's root -- which is the same thing the music browser does, and
-// the only way up that does not need a second control.
+// Back goes up a folder, or exits from the card root.
 static bool back_guard(void) {
 	if (!name_layer || !lv_obj_is_hidden(name_layer)) {
 		name_layer_hide();
@@ -1171,9 +1156,25 @@ static void loaded_cb(lv_event_t *e) {
 	rebuild();
 }
 
+static void unloaded_cb(lv_event_t *e) { (void)e; folder_sizes_cancel(sizes_serial); }
+
 void filespage_open(void) {
 	snprintf(path, sizeof(path), "%s", root_path);
 	switch_screen(filespage_screen);
+}
+
+bool filespage_open_subfolder(const char *relative) {
+	char candidate[sizeof(path)];
+	if (!root_path[0] || !storage_card_attached() ||
+		(size_t)snprintf(candidate, sizeof(candidate), "%s/%s", root_path, relative) >= sizeof(candidate)) return false;
+	char *root = realpath(root_path, NULL), *folder = realpath(candidate, NULL);
+	struct stat st;
+	bool ok = root && folder && path_is_within(folder, root) && stat(folder, &st) == 0 && S_ISDIR(st.st_mode) &&
+		strlen(root_path) + strlen(folder + strlen(root)) < sizeof(path);
+	if (ok) snprintf(path, sizeof(path), "%s%s", root_path, folder + strlen(root));
+	free(folder); free(root);
+	if (ok) switch_screen(filespage_screen);
+	return ok;
 }
 
 void filespage_init(gui_config_t *cfg) {
@@ -1184,8 +1185,6 @@ void filespage_init(gui_config_t *cfg) {
 	title_label = settingsrow_title(filespage_screen, cfg, "file_explorer");
 	settingsrow_title_corner_slots(title_label, cfg, 1);
 
-	// The one thing on this page that is about the folder rather than about an
-	// entry in it, so it is a corner button and not a row of the menu.
 	lv_obj_t *newdir_btn = lv_btn_create(filespage_screen);
 	lv_obj_set_size(newdir_btn, 56, 56);
 	lv_obj_align(newdir_btn, LV_ALIGN_TOP_RIGHT, -cfg->padding, cfg->padding + cfg->top_bar_height);
@@ -1214,8 +1213,6 @@ void filespage_init(gui_config_t *cfg) {
 	lv_obj_set_style_pad_gap(file_list, 8, 0);
 	lv_obj_set_scroll_dir(file_list, LV_DIR_VER);
 	lv_obj_set_flex_flow(file_list, LV_FLEX_FLOW_COLUMN);
-	// Set here and not in the row builder: an empty folder creates no rows, and
-	// the page still has to answer the swipe back.
 	lv_obj_set_event_bubble(file_list, true);
 	lv_obj_add_event_cb(file_list, list_scrolled_cb, LV_EVENT_SCROLL, NULL);
 
@@ -1330,6 +1327,7 @@ void filespage_init(gui_config_t *cfg) {
 	lv_obj_set_flex_flow(pick_list, LV_FLEX_FLOW_COLUMN);
 
 	lv_obj_add_event_cb(filespage_screen, loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
+	lv_obj_add_event_cb(filespage_screen, unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
 	switcher_attach_back_gesture(file_list);
 	switcher_set_back_guard(filespage_screen, back_guard);
 	switcher_set_back_guard_peek(filespage_screen, back_guard_peek);

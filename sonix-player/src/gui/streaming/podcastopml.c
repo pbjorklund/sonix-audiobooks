@@ -20,6 +20,7 @@
 #include "src/system/core/utils.h"
 #include "src/system/device/system.h"
 #include "src/system/net/wifi.h"
+#include "src/system/net/network_ready.h"
 #include "src/system/streaming/opml.h"
 #include "src/system/streaming/podcast.h"
 #include "src/system/streaming/podcastdl.h"
@@ -85,15 +86,7 @@ static int looked_at;
 static pthread_mutex_t lookup_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned lookup_generation;
 
-static bool network_up(void) {
-#ifdef HOST_BUILD
-	return true;
-#else
-	wifi_status_t status;
-	wifi_get_status(&status);
-	return status.state == WIFI_STATE_CONNECTED && status.ip[0] != '\0';
-#endif
-}
+static bool network_up(void) { return network_ready(); }
 
 static const char *file_name(const char *path) {
 	const char *slash = strrchr(path, '/');
