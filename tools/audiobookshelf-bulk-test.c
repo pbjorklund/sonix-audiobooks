@@ -38,11 +38,18 @@ int audiobookshelf_latest_episodes(const abs_auth_snapshot_t *auth, const char *
 	return n;
 }
 
+bool audiobookshelf_episode_progress(const abs_auth_snapshot_t *auth, http_op_t *op, char *owner, abs_progress_page_t *page) {
+	(void)auth; (void)op; (void)page;
+	strcpy(owner, "owner");
+	return true;
+}
+void audiobookshelf_progress_free(abs_progress_page_t *page) { (void)page; }
+
 bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *owner,
-	abs_episode_row_t *rows, int count, http_op_t *op, bool online, bool remove_played) {
+	abs_episode_row_t *rows, int count, http_op_t *op, const abs_progress_page_t *progress, unsigned generation) {
 	(void)auth; (void)op;
-	assert(!remove_played);
-	assert(online && !strcmp(owner, "owner") && count == CATALOGUE_SIZE);
+	assert(!generation);
+	assert(progress && !strcmp(owner, "owner") && count == CATALOGUE_SIZE);
 	rows[0].in_progress = true;
 	rows[1].finished = true;
 	return progress_ok;

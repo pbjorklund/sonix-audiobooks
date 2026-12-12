@@ -11,7 +11,7 @@ trap 'rm -rf "$work"' EXIT
 gcc -Wall -Wextra -Werror -Wno-unused-parameter -DHOST_BUILD=1 \
 	-I"$player" "$root/tools/tidalkeep-test.c" \
 	"$player/src/system/streaming/tidalkeep.c" \
-	"$player/src/system/streaming/tidalcache.c" \
+	"$player/src/system/streaming/tidalcache.c" "$player/src/system/streaming/tidal_kept_rows.c" \
 	"$player/src/system/streaming/streamturn.c" \
 	"$player/src/system/decode/growfile.c" \
 	"$player/src/system/library/mp4flac.c" \
@@ -25,6 +25,12 @@ gcc -Wall -Wextra -Werror -I"$player" "$root/tools/tidalsaved-test.c" \
 	"$player/src/system/streaming/tidalsaved.c" -lsqlite3 -o "$work/tidalsaved-test"
 mkdir "$work/saved"
 "$work/tidalsaved-test" "$work/saved"
+
+gcc -Wall -Wextra -Werror -DHOST_BUILD=1 -I"$player" "$root/tools/tidal-cleanup-test.c" \
+	"$player/src/system/streaming/tidal_cleanup.c" "$player/src/system/streaming/tidalsaved.c" \
+	"$player/src/system/core/json.c" -lsqlite3 -o "$work/tidal-cleanup-test"
+mkdir -p "$work/cleanup"
+"$work/tidal-cleanup-test" "$work/cleanup"
 
 mkdir -p "$work/one/.local/tidal-cache" "$work/two/.local/tidal-cache"
 gcc -Wall -Wextra -Werror -I"$player" "$root/tools/navigation-cache-test.c" \

@@ -501,19 +501,27 @@ static bool abs_json_segment(const json_doc_t *doc, int object, const char *name
 	return abs_segment(out);
 }
 
-bool audiobookshelf_episode_owner(const abs_auth_snapshot_t *auth, http_op_t *op, char owner[ABS_ID_MAX]) {
-	if (!owner) return false;
+void audiobookshelf_progress_free(abs_progress_page_t *page) {
+	json_free(&page->doc);
+	free(page->body);
+	*page = (abs_progress_page_t){0};
+}
+
+bool audiobookshelf_episode_progress(const abs_auth_snapshot_t *auth, http_op_t *op, char *owner, abs_progress_page_t *page) {
+	if (!owner || !page) return false;
 	owner[0] = '\0';
-	if (!auth || !auth->token[0]) return false;
-	char *body = NULL;
-	json_doc_t doc;
-	bool ok = api_request_with(auth->server, auth->token, "/api/me", NULL, &body, ABS_TIMEOUT_SECS, NULL, op);
-	if (ok && !http_last_truncated() && body && json_parse(body, &doc)) {
-		ok = abs_json_segment(&doc, json_root(&doc), "id", owner);
-		json_free(&doc);
-	} else ok = false;
-	free(body);
-	if (!ok) owner[0] = '\0';
+	if (auth && auth->token[0] && api_request_with(auth->server, auth->token, "/api/me", NULL, &page->body, ABS_TIMEOUT_SECS, NULL, op) &&
+		!http_last_truncated() && page->body && json_parse(page->body, &page->doc) &&
+		abs_json_segment(&page->doc, json_root(&page->doc), "id", owner)) return true;
+	audiobookshelf_progress_free(page);
+	owner[0] = '\0';
+	return false;
+}
+
+static bool audiobookshelf_episode_owner(const abs_auth_snapshot_t *auth, http_op_t *op, char owner[ABS_ID_MAX]) {
+	abs_progress_page_t page = {0};
+	bool ok = audiobookshelf_episode_progress(auth, op, owner, &page);
+	audiobookshelf_progress_free(&page);
 	return ok;
 }
 
@@ -1530,13 +1538,10 @@ static void apply_episode_state(const char *episode, double seconds, bool finish
 }
 
 bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *owner,
-	abs_episode_row_t *rows, int count, http_op_t *op, bool online, bool remove_played) {
+	abs_episode_row_t *rows, int count, http_op_t *op, const abs_progress_page_t *progress, unsigned generation) {
 	if (!auth || !owner || !owner[0] || count < 0 || (count && !rows)) return false;
-	unsigned generation = remove_played ? abs_download_card_generation() : 0;
-	char *body = NULL, verified[ABS_ID_MAX];
-	json_doc_t doc;
-	bool parsed = online && api_request_with(auth->server, auth->token, "/api/me", NULL, &body, 10, NULL, op) &&
-		!http_last_truncated() && body && json_parse(body, &doc);
+	char verified[ABS_ID_MAX];
+	json_doc_t doc = progress ? progress->doc : (json_doc_t){0};
 	// Index full-show rows for the batched local checkpoint lookup.
 	episode_state_rows_t index = {.count = count};
 	bool single_show = count > 0;
@@ -1546,7 +1551,7 @@ bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *
 		qsort(index.rows, (size_t)count, sizeof(*index.rows), episode_row_id_order);
 	}
 	bool got_snapshot = false;
-	if (parsed && abs_json_segment(&doc, json_root(&doc), "id", verified) && !strcmp(verified, owner)) {
+	if (doc.toks && abs_json_segment(&doc, json_root(&doc), "id", verified) && !strcmp(verified, owner)) {
 		int array = json_get(&doc, json_root(&doc), "mediaProgress");
 		if (array >= 0 && doc.toks[array].type == JSON_ARRAY) {
 			got_snapshot = true;
@@ -1559,6 +1564,7 @@ bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *
 				bool finished = json_obj_bool(&doc, at, "isFinished", false);
 				if (generation && finished) abs_episode_cleanup_synced(auth->server, owner, show, episode,
 					json_obj_llong(&doc, at, "lastUpdate", 0), generation, op);
+				if (!count) continue;
 				double seconds = json_double(&doc, json_get(&doc, at, "currentTime"), 0);
 				if (index.rows) {
 					if (!strcmp(rows[0].show_id, show)) apply_episode_state(episode, seconds, finished, false, &index);
@@ -1571,8 +1577,6 @@ bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *
 			}
 		}
 	}
-	if (parsed) json_free(&doc);
-	free(body);
 	if (index.rows) {
 		index.remote = got_snapshot;
 		if (!http_op_cancelled(op)) audiobookdb_episode_states(auth->server, owner, rows[0].show_id, apply_episode_state, &index);
@@ -1650,13 +1654,11 @@ int audiobookshelf_podcast_shows(const abs_auth_snapshot_t *auth, const char *li
 	return written;
 }
 
-void audiobookshelf_podcast_unheard(const abs_auth_snapshot_t *auth, const char *owner,
-	audiobookshelf_item_t *shows, int count, http_op_t *op) {
-	if (!auth || !owner || !owner[0] || !shows || count <= 0) return;
-	char *body = NULL;
-	json_doc_t doc;
-	if (api_request_with(auth->server, auth->token, "/api/me", NULL, &body, 10, NULL, op) &&
-		!http_last_truncated() && body && json_parse(body, &doc)) {
+void audiobookshelf_podcast_unheard(const abs_progress_page_t *snapshot, const char *owner,
+	audiobookshelf_item_t *shows, int count) {
+	if (!owner || !owner[0] || !shows || count <= 0) return;
+	if (snapshot && snapshot->doc.toks) {
+		json_doc_t doc = snapshot->doc;
 		char verified[ABS_ID_MAX];
 		int root = json_root(&doc), progress = json_get(&doc, root, "mediaProgress");
 		if (abs_json_segment(&doc, root, "id", verified) && !strcmp(verified, owner) &&
@@ -1673,9 +1675,7 @@ void audiobookshelf_podcast_unheard(const abs_auth_snapshot_t *auth, const char 
 				}
 			}
 		}
-		json_free(&doc);
 	}
-	free(body);
 }
 
 static int episode_recent_order(const void *a, const void *b) {
@@ -1688,15 +1688,13 @@ static int episode_recent_order(const void *a, const void *b) {
 
 // ABS recent-episodes excludes finished items server-side. Build the heard
 // view from the current user's completed episode identities instead.
-int audiobookshelf_recent_heard(const abs_auth_snapshot_t *auth, const char *owner,
+int audiobookshelf_recent_heard(const abs_auth_snapshot_t *auth, const abs_progress_page_t *snapshot, const char *owner,
 	const char *library, int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op) {
 	if (!auth || !owner || !owner[0] || !library || !out || !more || page < 0 ||
 		cap < 1 || cap > ABS_PAGE_LIMIT || page >= 4096 / cap) return -1;
 	*more = false;
-	char *body = NULL;
-	json_doc_t doc;
-	if (!api_request_with(auth->server, auth->token, "/api/me", NULL, &body, 10, NULL, op) ||
-		http_last_truncated() || !body || !json_parse(body, &doc)) { free(body); return -1; }
+	if (!snapshot || !snapshot->doc.toks) return -1;
+	json_doc_t doc = snapshot->doc;
 	char verified[ABS_ID_MAX];
 	int root = json_root(&doc), progress = json_get(&doc, root, "mediaProgress");
 	int kept = 0, keep = (page + 1) * cap;
@@ -1755,8 +1753,6 @@ int audiobookshelf_recent_heard(const abs_auth_snapshot_t *auth, const char *own
 	if (ok && count > 0) memcpy(out, rows + offset, (size_t)count * sizeof(*out));
 	free(episode);
 	free(rows);
-	json_free(&doc);
-	free(body);
 	return ok ? count : -1;
 }
 

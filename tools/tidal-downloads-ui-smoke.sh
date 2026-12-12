@@ -463,7 +463,7 @@ assert r > 225 and g < 40 and b > 155, "cached cover missing while catalogue req
     shot cache-restarted
     assert_label cache-restarted 'Updated Fixture'; [[ $(grep -c 'GET /users/1/favorites/albums?' "$WORK/mock.log") == "$reads" ]]
     ffmpeg -v error -i "$WORK/cache-restarted.png" -pix_fmt rgb24 -f rawvideo - | python3 -c 'import sys; p=sys.stdin.buffer.read(); assert sum(r>225 and g<40 and b>155 for r,g,b in zip(p[0::3],p[1::3],p[2::3]))>1500, "thumbnail missing after JPEG cleanup and restart"'
-    printf 'TIDAL cached lists: warm and restarted opens made no collection request; explicit refresh, error and stale response passed.\n'
+    source "$ROOT/tools/tidal-featured-cache-smoke.inc"
     exit 0
 fi
 if [[ ${1:-} == local ]]; then
@@ -675,7 +675,7 @@ assert sum(p[i+2] > 150 and p[i+2] > 2*p[i] for i in ((600*y+x)*3 for y in range
     assert_label fixture-album-refreshed 'Fixture Track 21'
     [[ $(grep -c 'GET /albums/21/tracks?' "$WORK/mock.log") == 3 ]]
     [[ $(grep -c 'GET /audio/' "$WORK/mock.log") == 3 ]]
-    printf 'TIDAL favourites and album refresh passed; refreshing did not fetch audio.\n'
+    source "$ROOT/tools/tidal-cleanup-smoke.inc"
     exit 0
 fi
 click 190 200

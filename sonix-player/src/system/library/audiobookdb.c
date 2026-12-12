@@ -798,7 +798,7 @@ unsigned audiobookdb_history_generation(void) {
 bool audiobookdb_episode_get(const abs_episode_manifest_t *id, abs_episode_checkpoint_t *out, unsigned *generation) {
 	pthread_mutex_lock(&db_lock);
 	if (generation) *generation = audiobookdb_history_generation();
-	bool ok = abs_episode_progress_schema(db) && abs_episode_progress_get(db, id, out);
+	bool ok = abs_episode_progress_get(db, id, out); // A card without a progress table has no checkpoints.
 	pthread_mutex_unlock(&db_lock);
 	return ok;
 }

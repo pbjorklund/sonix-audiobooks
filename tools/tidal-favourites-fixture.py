@@ -70,6 +70,14 @@ class Handler(BaseHTTPRequestHandler):
             query = parse_qs(request.query)
             offset, limit = int(query.get("offset", [0])[0]), int(query.get("limit", [100])[0])
             self.send_json({"items": items[offset:offset + limit], "totalNumberOfItems": len(items)})
+        elif path in ("/featured/new/albums", "/featured/top/albums"):
+            if (work / "hold-featured").exists():
+                (work / "featured-started").touch()
+                deadline = time.monotonic() + 10
+                while (work / "hold-featured").exists() and time.monotonic() < deadline:
+                    time.sleep(.05)
+            title = "New Fixture" if "/new/" in path else "Top Fixture"
+            self.send_json({"items": [dict(album, title=title)], "totalNumberOfItems": 1})
         elif path == "/users/1/favorites/albums":
             if (work / "hold-favourites").exists():
                 (work / "favourites-refresh-started").touch()
@@ -78,6 +86,8 @@ class Handler(BaseHTTPRequestHandler):
                     time.sleep(.05)
             if (work / "reject-favourites").exists():
                 self.send_json({"userMessage": "Fixture offline"}, status=503)
+            elif (work / "removed-album").exists():
+                self.send_json({"items": [], "totalNumberOfItems": 0})
             elif queue_all:
                 offset = int(parse_qs(request.query).get("offset", [0])[0])
                 # Repeated entries keep the fixture small while forcing a second page

@@ -49,6 +49,12 @@ int main(int argc, char **argv) {
 	assert(tidalsaved_snapshot_load(root,"1:SE",1,out,2,&more,cursor)==0 && !more);
 	assert(tidalsaved_snapshot_store(root,"1:SE",1,NULL,0,false,NULL));
 	assert(tidalsaved_snapshot_load(root,"1:SE",1,out,2,&more,cursor)==-1);
+	long albums[] = {12, 13, 14};
+	bool seen[3];
+	assert(tidalsaved_favourite_history(root, "1:SE", &albums[2], 1, albums, seen, 3));
+	assert(seen[0] && !seen[1] && seen[2]);
+	assert(tidalsaved_favourite_history(root, "2:SE", NULL, 0, albums, seen, 3));
+	assert(!seen[0] && !seen[1] && !seen[2]);
 	const long ids[] = {3, 1, 3, 2};
 	long actual[4];
 	tidal_playlist_t playlist[2];

@@ -43,8 +43,12 @@ bool abs_episode_queue_unfinished(const abs_auth_snapshot_t *auth, const char *o
 	if (show[0]) {
 		abs_episode_row_t *rows = NULL;
 		int count = audiobookshelf_show_episodes(auth, show, op, &rows, NULL);
-		bool ok = count == 0 || (count > 0 && audiobookshelf_episode_badges(auth, owner, rows, count, op, true, false) &&
+		abs_progress_page_t progress = {0};
+		char verified[ABS_ID_MAX];
+		bool ok = count == 0 || (count > 0 && audiobookshelf_episode_progress(auth, op, verified, &progress) &&
+			!strcmp(owner, verified) && audiobookshelf_episode_badges(auth, owner, rows, count, op, &progress, 0) &&
 			queue_rows(auth, owner, library, rows, count, false, op, card, queued));
+		audiobookshelf_progress_free(&progress);
 		free(rows);
 		return ok;
 	}

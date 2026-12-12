@@ -36,6 +36,43 @@ static sqlite3 *open_db(const char *root, bool write) {
 	return db;
 }
 
+static bool history_schema(sqlite3 *db) {
+	return sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS favourite_history("
+		"scope TEXT, album INTEGER, PRIMARY KEY(scope,album))", NULL, NULL, NULL) == SQLITE_OK;
+}
+
+// Keep evidence even when a refresh or an explicit unfavourite replaces the snapshot.
+static bool remember_snapshot(sqlite3 *db) {
+	return history_schema(db) && sqlite3_exec(db, "INSERT OR IGNORE INTO favourite_history "
+		"SELECT scope,CAST(id AS INTEGER) FROM album_lists_v1 WHERE list=1 AND pos>=0 "
+		"AND id=CAST(CAST(id AS INTEGER) AS TEXT) AND CAST(id AS INTEGER)>0", NULL, NULL, NULL) == SQLITE_OK;
+}
+
+bool tidalsaved_favourite_history(const char *root, const char *scope, const long *current, int count,
+	const long *albums, bool *seen, int tracks) {
+	if (!scope || !*scope) return false;
+	sqlite3 *db = open_db(root, true);
+	if (!db) return false;
+	bool ok = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK && history_schema(db);
+	const char *sql[] = {"INSERT OR IGNORE INTO favourite_history VALUES(?,?)",
+		"SELECT 1 FROM favourite_history WHERE scope=? AND album=?"};
+	for (int query = 0; ok && query < 2; query++) {
+		sqlite3_stmt *s = NULL;
+		ok = sqlite3_prepare_v2(db, sql[query], -1, &s, NULL) == SQLITE_OK &&
+			sqlite3_bind_text(s, 1, scope, -1, SQLITE_STATIC) == SQLITE_OK;
+		for (int i = 0; ok && i < (query ? tracks : count); i++) {
+			ok = sqlite3_bind_int64(s, 2, query ? albums[i] : current[i]) == SQLITE_OK;
+			int rc = ok ? sqlite3_step(s) : SQLITE_ERROR;
+			if (query) seen[i] = rc == SQLITE_ROW;
+			ok = (rc == SQLITE_DONE || (query && rc == SQLITE_ROW)) && sqlite3_reset(s) == SQLITE_OK;
+		}
+		sqlite3_finalize(s);
+	}
+	ok = ok && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+	sqlite3_close(db);
+	return ok;
+}
+
 static bool snapshot_schema(sqlite3 *db) {
 	if (sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS album_lists_v1("
 		"scope,list,pos,id,title,artist,cover,year,tracks,hires,account,more,folder,disk_bytes,"
@@ -56,6 +93,7 @@ bool tidalsaved_snapshot_store(const char *root, const char *scope, int list, co
 		return false;
 	sqlite3_stmt *s = NULL;
 	bool ok = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK && snapshot_schema(db) &&
+		(list != 1 || remember_snapshot(db)) &&
 			  sqlite3_prepare_v2(db, "DELETE FROM album_lists_v1 WHERE scope=?1 AND list=?2", -1, &s, NULL) == SQLITE_OK && sqlite3_bind_text(s, 1, scope, -1, SQLITE_STATIC) == SQLITE_OK && sqlite3_bind_int(s, 2, list) == SQLITE_OK && sqlite3_step(s) == SQLITE_DONE;
 	sqlite3_finalize(s);
 	s = NULL;
@@ -74,7 +112,7 @@ bool tidalsaved_snapshot_store(const char *root, const char *scope, int list, co
 		sqlite3_reset(s);
 	}
 	sqlite3_finalize(s);
-	ok = ok && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+	ok = ok && (list != 1 || remember_snapshot(db)) && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
 	sqlite3_close(db);
 	return ok;
 }

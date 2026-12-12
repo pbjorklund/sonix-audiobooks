@@ -9,7 +9,7 @@ for source in "$source_dir"/*.ini; do
 		tidal_download_all_albums tidal_download_all_albums_note \
 		tidal_album_download_queued_note tidal_downloads_finished tidal_downloads_failed_note \
 		tidal_retry_failed_downloads tidal_remove_download tidal_download_remove_note \
-		tidal_remove_album_download tidal_album_remove_note tidal_album_remove_failed \
+		tidal_remove_album_download tidal_album_remove_note tidal_album_remove_failed tidal_cleanup tidal_cleanup_note \
 		tidal_download_progress tidal_album_partial tidal_album_downloaded tidal_download_queue_full \
 		tidal_album_refresh tidal_album_refresh_failed tidal_local_album_found tidal_link_local_album tidal_linked_tracks \
 		tidal_group_downloads tidal_group_partial tidal_group_not_downloaded \

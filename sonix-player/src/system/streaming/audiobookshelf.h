@@ -9,6 +9,7 @@
 // queue's types: the ops receive jobs, file rows and plans, never tokens.
 #include "abs_download.h"
 #include "abs_profiles.h"
+#include "abs_progress_page.h"
 
 #define ABS_ID_MAX 96
 #define ABS_HOME_PER_SHELF 4
@@ -124,7 +125,6 @@ typedef struct {
 
 bool audiobookshelf_episode(const abs_auth_snapshot_t *auth, const char *show_id,
 	const char *episode_id, abs_episode_t *out, http_op_t *op);
-bool audiobookshelf_episode_owner(const abs_auth_snapshot_t *auth, http_op_t *op, char owner[ABS_ID_MAX]);
 
 typedef struct {
 	char show_id[ABS_ID_MAX];
@@ -137,15 +137,15 @@ typedef struct {
 } abs_episode_row_t;
 // Returns whether a verified server progress snapshot was applied. Local badges may still be set on false.
 bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *owner,
-	abs_episode_row_t *rows, int count, http_op_t *op, bool online, bool remove_played);
+	abs_episode_row_t *rows, int count, http_op_t *op, const abs_progress_page_t *progress, unsigned generation);
 
 int audiobookshelf_podcast_shows(const abs_auth_snapshot_t *auth, const char *library,
 	const char *search, int page, int order, audiobookshelf_item_t *out, int cap, bool *more, http_op_t *op);
 void audiobookshelf_episode_show_title(const abs_auth_snapshot_t *auth, const char *show, http_op_t *op,
 	char title[ABS_NAME_MAX]);
-void audiobookshelf_podcast_unheard(const abs_auth_snapshot_t *auth, const char *owner,
-	audiobookshelf_item_t *shows, int count, http_op_t *op);
-int audiobookshelf_recent_heard(const abs_auth_snapshot_t *auth, const char *owner,
+void audiobookshelf_podcast_unheard(const abs_progress_page_t *progress, const char *owner,
+	audiobookshelf_item_t *shows, int count);
+int audiobookshelf_recent_heard(const abs_auth_snapshot_t *auth, const abs_progress_page_t *snapshot, const char *owner,
 	const char *library, int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op);
 int audiobookshelf_latest_episodes(const abs_auth_snapshot_t *auth, const char *library,
 	int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op);

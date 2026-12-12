@@ -1,5 +1,5 @@
 #include "tidal.h"
-
+#include "tidal_cleanup.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1316,35 +1316,32 @@ int tidal_playlist_tracks(const char *playlist_id, int offset, tidal_track_t *ou
 	return fetch_list(url, track_reader, out, limit);
 }
 
-// ---------------------------------------------------------------------------
-// the user's favourites and playlists
-// ---------------------------------------------------------------------------
-
-// Ordered by date added, newest first, which is the order they are wanted in.
-// Tidal's default is ascending, putting whatever was favourited in 2013 on top.
 static int favorites(const char *kind, int offset, reader_fn read, void *out, int max) {
-	if (max <= 0) {
-		return 0;
-	}
+	if (max <= 0) return 0;
 	if (!tidal_logged_in()) {
 		set_error("%s", tr("tidal_not_signed_in"));
 		return -1;
 	}
-
 	char url[768];
 	snprintf(url, sizeof(url), "%s/users/%s/favorites/%s?countryCode=%s&limit=%d&offset=%d&order=DATE&orderDirection=DESC",
 			 api_url, user_id, kind, country(), max, offset);
-	return fetch_list(url, read, out, max);
+	if (read) return fetch_list(url, read, out, max);
+	char *body = NULL;
+	json_doc_t doc;
+	if (!api_call(url, &body, &doc)) return -1;
+	int count = tidal_cleanup_page(&doc, out, offset, max);
+	api_done(body, &doc);
+	return count;
 }
-
+int tidal_cleanup_fetch(tidal_favourites_t *set) {
+	return favorites("albums", set->count, NULL, set, TIDAL_FAVORITES_PAGE);
+}
 int tidal_favorite_tracks(int offset, tidal_track_t *out, int max) {
 	return favorites("tracks", offset, track_reader, out, max);
 }
-
 int tidal_favorite_albums(int offset, tidal_album_t *out, int max) {
 	return favorites("albums", offset, album_reader, out, max);
 }
-
 int tidal_favorite_artists(int offset, tidal_artist_t *out, int max) {
 	return favorites("artists", offset, artist_reader, out, max);
 }

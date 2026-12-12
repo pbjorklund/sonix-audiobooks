@@ -224,6 +224,7 @@ static inline void tidalcache_kept_album_counts(const char *const *ids, int *cou
 
 // Deletes a track's files and sidecars and lifts its keep marker.
 bool tidalcache_remove_track(long track_id);
+bool tidalcache_remove_unfavourited(long id, long album);
 // Delete one album’s downloaded and linked audio, excluding playlist-only tracks.
 bool tidalcache_remove_album(const char *album, const char *artist, const char *playing);
 

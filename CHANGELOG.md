@@ -2,6 +2,28 @@
 
 All entries here are specific to Sonix Audiobooks. The project also inherits ongoing work from [Sonix Player](https://github.com/Tartarus6/sonix-player); upstream changes are not repeated line-by-line here.
 
+## Sonix Audiobooks 1.3.1.31 (2026-12-12)
+
+### Remove unfavourited albums from the SD card
+
+Connect to Wi-Fi and open **TIDAL → Favourite albums → ⋮ → Remove unfavourited albums**. Sonix checks the full online list, then shows the number of downloaded tracks it can remove. Choose **Cancel** to keep everything or **Delete** to permanently remove those tracks from the card. This does not change your TIDAL account.
+
+- Only albums Sonix previously recorded as favourites for this account and country on this card qualify. An older download without that history stays on the card. Running the check also records current favourites for future comparisons.
+- Linked personal files and playlist-only downloads stay on the card. The separate **Delete album files** command still has different rules and can delete linked music.
+- Stop playback and let downloads finish first. Sonix checks the list and card again after confirmation. It stops if it cannot verify the list or if the selection changes. The check supports up to 5,000 favourites and 5,000 candidate tracks. Deletion works one track at a time, so a card error can leave a partly removed album.
+- The new menu and confirmation are available in all 12 player languages.
+
+### Faster browsing
+
+- **TIDAL Downloads:** Artists, albums, tracks and download badges share a sorted index. Sonix builds it during the existing startup scan instead of repeatedly opening the same files on the card. It skips unnecessary file checks on cards without older loose downloads.
+- **TIDAL discovery:** New releases, Most streamed and Recommended can display recently viewed results immediately while checking for updates in the background. Each list has a separate cache for the signed-in account.
+- **Audiobookshelf books:** Shelves appear before missing covers finish loading. Artwork updates keep your scroll position.
+- **Audiobookshelf podcasts:** Shows and Latest episodes reuse account and listening progress data within each request. Lists appear before routine played-file cleanup. Downloaded shows do fewer card and database reads, scrolling avoids redundant row updates, and episode details can use cached show artwork.
+
+### Known limits
+
+The first visit to a large remote podcast show can still take several seconds. Some podcast covers farther down a list may still show the microphone icon. This release does not fix that artwork issue.
+
 ## Sonix Audiobooks 1.3.1.30 (2026-12-12)
 
 - **Audiobookshelf audiobooks:** Choose **⋮ → Refresh** on the library home, book list, or search results. The current view stays in place if the request fails.

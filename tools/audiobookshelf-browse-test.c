@@ -705,14 +705,14 @@ static void podcast_catalogue_tests(void) {
 	expect_str("newest shows", captured_path(), "/api/libraries/lib/items?limit=1&page=0&sort=addedAt&minified=1&desc=1");
 	assert(audiobookshelf_podcast_shows(&auth, "lib", NULL, 0, -1, results, 1, &more, NULL) == 1);
 	expect_str("oldest shows", captured_path(), "/api/libraries/lib/items?limit=1&page=0&sort=addedAt&minified=1&desc=0");
-	snprintf(spy.body, sizeof(spy.body), "{\"id\":\"owner\",\"mediaProgress\":["
-		"{\"episodeId\":\"a\",\"libraryItemId\":\"show-1\",\"isFinished\":true},"
-		"{\"episodeId\":\"b\",\"libraryItemId\":\"show-1\",\"isFinished\":false},"
-		"{\"episodeId\":\"c\",\"libraryItemId\":\"other-show\",\"isFinished\":true}]}");
-	audiobookshelf_podcast_unheard(&auth, "other-owner", results, 1, NULL);
-	expect_int("other account cannot supply a count", results[0].unheard, -1);
-	audiobookshelf_podcast_unheard(&auth, "owner", results, 1, NULL);
-	expect_int("show unheard count", results[0].unheard, 40);
+	abs_progress_page_t snapshot = {0}; char owner[ABS_ID_MAX];
+	snprintf(spy.body, sizeof(spy.body), "{\"id\":\"owner\",\"mediaProgress\":[{\"episodeId\":\"a\",\"libraryItemId\":\"show-1\",\"isFinished\":true},{\"episodeId\":\"b\",\"libraryItemId\":\"show-1\",\"isFinished\":false},{\"episodeId\":\"c\",\"libraryItemId\":\"other-show\",\"isFinished\":true}]}");
+	assert(audiobookshelf_episode_progress(&auth, NULL, owner, &snapshot)); spy.url[0] = 0;
+	audiobookshelf_podcast_unheard(&snapshot, "other-owner", results, 1);
+	assert(results[0].unheard == -1);
+	audiobookshelf_podcast_unheard(&snapshot, owner, results, 1);
+	assert(results[0].unheard == 40 && !spy.url[0]);
+	audiobookshelf_progress_free(&snapshot);
 	snprintf(spy.body, sizeof(spy.body), "{\"podcast\":[{\"libraryItem\":{\"id\":\"show-1\"}},"
 		"{\"libraryItem\":{\"id\":\"show-2\"}}],\"book\":[{\"libraryItem\":{\"id\":\"book-1\"}}]}");
 	expect_int("podcast search", audiobookshelf_podcast_shows(&auth, "lib", "show & host", 0, 0, results, 1, &more, NULL), 1);

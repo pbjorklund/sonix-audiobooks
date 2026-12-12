@@ -1,11 +1,25 @@
 #include "abs_book_home.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #include "src/gui/nowplaying/cover.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/theme.h"
+
+int abs_book_home_covers(abs_book_home_t *home, char missing[][ABS_ID_MAX]) {
+	int count = 0;
+	for (int row = 0; row < 2; row++) {
+		for (int i = 0; i < home->counts[row]; i++) {
+			const audiobookshelf_item_t *item = &home->items[row][i];
+			if (!item->cover[0] || abs_cover_cached_shelf(home->server, item->id,
+				home->covers[row][i], ABS_COVER_PATH_MAX)) continue;
+			if (missing && count < ABS_COVER_FILES_MAX) strcpy(missing[count++], item->id);
+		}
+	}
+	return count;
+}
 
 static void home_cover_delete(lv_event_t *e) {
 	cover_image_t *image = lv_event_get_user_data(e);

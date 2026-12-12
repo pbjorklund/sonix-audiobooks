@@ -69,7 +69,7 @@ static int abs_list_canvas_height(const abs_list_t *list) {
 // Recomputes the visible window from the parent's scroll position and
 // refills the pool from `first`: rows past the end of the data hide, every
 // other row is re-bound in place at its slot.
-static void abs_list_rebind(abs_list_t *list) {
+static void bind_window(abs_list_t *list, bool scrolling) {
 	lv_obj_t *parent = lv_obj_get_parent(list->canvas);
 	int scroll_y = lv_obj_get_scroll_y(parent);
 	int canvas_y = lv_obj_get_y(list->canvas);
@@ -78,6 +78,9 @@ static void abs_list_rebind(abs_list_t *list) {
 	// One row above the viewport top stays bound, so coverage never lags the
 	// scroll by more than the row that is already leaving.
 	int first = top > 0 ? top - 1 : 0;
+	// Sub-row scroll events move the canvas, not its bound data. Explicit
+	// refreshes still recheck download state even at the same offset.
+	if (scrolling && list->row_index[0] == first) return;
 	int window = ABS_LIST_ROW_POOL;
 	if (first + window > list->count) window = list->count - first;
 	if (window < 0) window = 0;
@@ -115,8 +118,10 @@ static void abs_list_rebind(abs_list_t *list) {
 	}
 }
 
+static void abs_list_rebind(abs_list_t *list) { bind_window(list, false); }
+
 static void scroll_cb(lv_event_t *e) {
-	abs_list_rebind((abs_list_t *)lv_event_get_user_data(e));
+	bind_window(lv_event_get_user_data(e), true);
 }
 
 static void row_clicked_cb(lv_event_t *e) {

@@ -38,6 +38,8 @@
 #include "src/system/streaming/tidalcache.h"
 #include "src/system/streaming/tidalkeep.h"
 #include "src/system/streaming/tidalsaved.h"
+#include "src/system/streaming/tidal_cleanup.h"
+#include "src/system/streaming/tidal_album_link.h"
 #include "src/system/streaming/streamturn.h"
 #include "src/system/streaming/tidalsync.h"
 #include "src/system/core/utils.h"
@@ -49,7 +51,6 @@
 // Results return via gui_post(), not a cross-thread LVGL call.
 // TIDAL uses device-code login, UUID playlists, and FILE or DASH playback.
 
-#define TIDAL_PAGE_LIMIT 50
 // Cap on held entries: four pages, like the radio stations. Reaching the end
 // asks for fifty more; past this cap the list really does stop, because every
 // entry is static memory on a device with 64 MB in total.
@@ -93,7 +94,7 @@ typedef enum {
 	JOB_DOWNLOAD_ALBUM_LIST,
 	JOB_LINK_KEPT_ALBUMS,
 	JOB_REFRESH_KEPT_ALBUM,
-	JOB_REMOVE_KEPT_ALBUM,
+	JOB_REMOVE_KEPT_ALBUM, JOB_CHECK_REMOVED, JOB_DELETE_REMOVED,
 } job_kind_t;
 
 typedef struct {
@@ -148,13 +149,14 @@ static int disk_list(job_kind_t kind) { return kind == JOB_FAV_ALBUMS ? 1 : 2; }
 static lv_obj_t *refresh_spinner;
 
 static size_t cache_row_size(job_kind_t kind) {
-	if (kind == JOB_FAV_ALBUMS || kind == JOB_SAVED_ALBUMS || kind == JOB_KEPT_ALBUMS || kind == JOB_KEPT_ARTISTS) return sizeof(tidal_album_t);
+	if (kind == JOB_FEATURED || kind == JOB_FAV_ALBUMS || kind == JOB_SAVED_ALBUMS || kind == JOB_KEPT_ALBUMS || kind == JOB_KEPT_ARTISTS) return sizeof(tidal_album_t);
 	if (kind == JOB_ALBUM_TRACKS || kind == JOB_FAV_TRACKS || kind == JOB_PLAYLIST_TRACKS || kind == JOB_KEPT_TRACKS) return sizeof(tidal_track_t);
 	return 0;
 }
 
 static bool same_cached_list(const job_t *a, const job_t *b) {
 	return a->kind == b->kind && a->id == b->id && !strcmp(a->id_text, b->id_text) &&
+		(a->kind != JOB_FEATURED || !strcmp(a->text2, b->text2)) &&
 		(!kept_list(a->kind) || (!strcmp(a->artist, b->artist) && !strcmp(a->text, b->text)));
 }
 
@@ -752,6 +754,10 @@ static void ask_kept_remove(void *user) {
 }
 
 static job_t album_to_remove;
+static void cleanup_albums(void *confirmed) {
+	if (lv_screen_active() == list_screen && list_kind == JOB_FAV_ALBUMS)
+		run(&(job_t){.kind = confirmed ? JOB_DELETE_REMOVED : JOB_CHECK_REMOVED}, "loading");
+}
 static void do_kept_album_remove(void *user) {
 	(void)user;
 	run(&album_to_remove, "loading");
@@ -1553,7 +1559,7 @@ static void job_result_taken(void) {
 	pthread_mutex_unlock(&job_lock);
 }
 
-static int downloads_queued;
+static int downloads_queued, cleanup_count;
 static bool download_enqueue_failed;
 
 static struct {
@@ -1637,6 +1643,19 @@ static void job_done_cb(void *user) {
 	// Hold the worker until job_result_taken() releases the result buffers.
 	if (result_kind != JOB_PLAY && !play_starting) busy_hide();
 
+	if (result_kind == JOB_CHECK_REMOVED || result_kind == JOB_DELETE_REMOVED) {
+		char message[512];
+		if (result_kind == JOB_DELETE_REMOVED) refresh_album_badges();
+		if (result_error[0]) gui_notify_popup(result_error);
+		else if (result_kind == JOB_DELETE_REMOVED) toast_success("done");
+		else if (!cleanup_count) gui_notify_popup("no_results");
+		else {
+			snprintf(message, sizeof(message), tr("tidal_cleanup_note"), cleanup_count);
+			confirm_show("tidal_cleanup", message, "delete", cleanup_albums, &cleanup_count);
+		}
+		job_result_taken();
+		return;
+	}
 	if (result_kind == JOB_REMOVE_KEPT_ALBUM) {
 		if (result_error[0]) gui_notify_popup(result_error);
 		job_result_taken();
@@ -1719,17 +1738,7 @@ static void job_done_cb(void *user) {
 			job_result_taken();
 			return;
 		}
-		fill_list(result_from);
-		page_loading = false;
-		page_more = (result_count - result_from == TIDAL_PAGE_LIMIT) && result_count < TIDAL_MAX_HELD;
-		// Before switch_screen(): to tell whether the page is being entered
-		// from outside, the history looks at which screen is active, and must
-		// see it as it was before the change.
-		list_nav_commit();
-		if (lv_screen_active() != list_screen && result_from == 0) {
-			switch_screen(list_screen);
-		}
-		break;
+		// Fall through: successful showcases use the same pagination and cache as other lists.
 
 	default:
 		fill_list(result_from);
@@ -2453,56 +2462,7 @@ static int load_saved_albums(tidal_album_t *albums, int offset, int max, char cu
 	return count || online ? count - offset : -1;
 }
 
-static int link_album_page(const tidal_album_t *albums, int count, tidal_track_t *tracks) {
-	int kept[TIDAL_PAGE_LIMIT];
-	const char *ids[TIDAL_PAGE_LIMIT];
-	for (int i = 0; i < count; i++) ids[i] = albums[i].id_text;
-	tidalcache_kept_album_counts(ids, kept, count);
-	int linked = 0;
-	bool failed = false;
-	for (int i = 0; i < count; i++) {
-		const tidal_album_t *album = &albums[i];
-		if ((album->track_count > 0 && kept[i] >= album->track_count) || !tidalcache_has_album_folder(album)) continue;
-		for (int offset = 0; offset < 1000; offset += TIDAL_PAGE_LIMIT) {
-			int n = tidal_album_tracks_known(album, offset, tracks, TIDAL_PAGE_LIMIT);
-			if (n < 0) { failed = true; break; }
-			linked += tidalcache_link_album_tracks(album, tracks, n);
-			if (n < TIDAL_PAGE_LIMIT || (album->track_count > 0 && offset + n >= album->track_count)) break;
-		}
-	}
-	return failed ? -linked - 1 : linked;
-}
 
-static int link_list_albums(int visible, bool all_favourites, char *error, size_t cap) {
-	tidal_album_t *albums = calloc(TIDAL_PAGE_LIMIT, sizeof(*albums));
-	tidal_track_t *tracks = calloc(TIDAL_PAGE_LIMIT, sizeof(*tracks));
-	int linked = 0;
-	bool failed = !albums || !tracks;
-	if (!failed) {
-		for (int offset = 0; offset < 5000; offset += TIDAL_PAGE_LIMIT) {
-			int n;
-			if (offset < visible) {
-				n = visible - offset < TIDAL_PAGE_LIMIT ? visible - offset : TIDAL_PAGE_LIMIT;
-				memcpy(albums, result_albums + offset, (size_t)n * sizeof(*albums));
-			} else {
-				if (!all_favourites) break;
-				n = tidal_favorite_albums(offset, albums, TIDAL_PAGE_LIMIT);
-				if (n < 0) { failed = true; break; }
-			}
-			int added = link_album_page(albums, n, tracks);
-			linked += added < 0 ? -added - 1 : added;
-			failed |= added < 0;
-			if (n < TIDAL_PAGE_LIMIT) break;
-		}
-	}
-	free(albums);
-	free(tracks);
-	if (failed) {
-		int n = snprintf(error, cap, tr("tidal_linked_tracks"), linked);
-		if (n >= 0 && (size_t)n < cap) snprintf(error + n, cap - (size_t)n, "\n%s", tr("tidal_change_refused"));
-	}
-	return linked;
-}
 
 typedef struct {
 	tidal_track_t *tracks;
@@ -2610,7 +2570,8 @@ static void *worker_main(void *arg) {
 		// Playback needs the current list; pagination preserves earlier rows.
 		bool preserve_list = job.kind == JOB_PLAY || job.kind == JOB_DOWNLOAD_ALBUM ||
 			job.kind == JOB_DOWNLOAD_PLAYLIST || job.kind == JOB_DOWNLOAD_ALBUM_LIST || job.kind == JOB_REFRESH_KEPT_ALBUM ||
-			job.kind == JOB_SAVE_ACCOUNT_ALBUM || job.kind == JOB_LINK_KEPT_ALBUMS || job.kind == JOB_REMOVE_KEPT_ALBUM;
+			job.kind == JOB_SAVE_ACCOUNT_ALBUM || job.kind == JOB_LINK_KEPT_ALBUMS || job.kind == JOB_REMOVE_KEPT_ALBUM ||
+			job.kind == JOB_CHECK_REMOVED || job.kind == JOB_DELETE_REMOVED;
 		if (!preserve_list && off == 0) {
 			result_count = 0;
 			result_title[0] = '\0';
@@ -2798,6 +2759,11 @@ static void *worker_main(void *arg) {
 			snprintf(result_title, sizeof(result_title), "%.159s", job.text[0] ? job.text : tr("tidal_tracks"));
 			break;
 
+		case JOB_CHECK_REMOVED:
+		case JOB_DELETE_REMOVED:
+			cleanup_count = tidal_cleanup_run(tidal_card_root(), job.kind == JOB_DELETE_REMOVED);
+			if (cleanup_count < 0) snprintf(result_error, sizeof(result_error), "%s", tr("tidal_album_remove_failed"));
+			break;
 		case JOB_REMOVE_KEPT_ALBUM: {
 			char playing[512] = "";
 			if (audio_get_status() != AUDIO_STATUS_STOPPED) audio_get_current_file(playing, sizeof(playing));
@@ -2841,7 +2807,7 @@ static void *worker_main(void *arg) {
 		}
 
 		case JOB_LINK_KEPT_ALBUMS:
-			downloads_queued = link_list_albums(kept_count, job.id == JOB_FAV_ALBUMS, result_error, sizeof(result_error));
+			downloads_queued = tidal_link_list_albums(result_albums, kept_count, job.id == JOB_FAV_ALBUMS, result_error, sizeof(result_error));
 			break;
 		case JOB_DOWNLOAD_ALBUM_LIST:
 			queue_album_list((job_kind_t)job.id, job.download_quality);
@@ -2974,7 +2940,7 @@ static bool inflight_replace; // tab switches replace the displayed view
 static bool job_is_list(job_kind_t kind) {
 	return kind != JOB_PLAY && kind != JOB_DOWNLOAD_ALBUM && kind != JOB_DOWNLOAD_PLAYLIST && kind != JOB_DOWNLOAD_ALBUM_LIST &&
 		   kind != JOB_REFRESH_KEPT_ALBUM && kind != JOB_SAVE_ACCOUNT_ALBUM && kind != JOB_LINK_KEPT_ALBUMS && kind != JOB_LOGIN_BEGIN &&
-		   kind != JOB_LOGIN_POLL && kind != JOB_NONE;
+		   kind != JOB_LOGIN_POLL && kind != JOB_CHECK_REMOVED && kind != JOB_DELETE_REMOVED && kind != JOB_NONE;
 }
 
 // The job put nothing on screen: navigation stays exactly as it was, and the
@@ -3222,6 +3188,7 @@ static void background_list(const job_t *job, unsigned serial) {
 			result->count = tidal_favorite_albums(0, albums, result->limit);
 			break;
 		}
+		case JOB_FEATURED: result->count = tidal_featured_albums(job->text2, 0, result->rows, result->limit); break;
 		case JOB_FAV_TRACKS: result->count = tidal_favorite_tracks(0, result->rows, result->limit); break;
 		case JOB_ALBUM_TRACKS:
 			result->count = job->album_hint.cover[0] && job->album_hint.artist[0]
@@ -4050,9 +4017,7 @@ static void featured_job_cb(lv_event_t *e) {
 	if (slot < 0 || slot >= 3) {
 		return;
 	}
-	job_t job = {0};
-	job.kind = JOB_FEATURED;
-	job.index = slot;
+	job_t job = {.kind = JOB_FEATURED, .index = slot};
 	snprintf(job.text2, sizeof(job.text2), "%s", FEATURED_TYPES[slot]);
 	snprintf(job.text, sizeof(job.text), "%s", tr(FEATURED_NAMES[slot]));
 	run(&job, "loading");
@@ -4171,7 +4136,6 @@ bool tidalpage_open_album(const char *album_id, const char *title) {
 }
 
 static void home_loaded_cb(lv_event_t *e) {
-	(void)e;
 #ifndef HOST_BUILD
 	// On the device the card may have changed; the simulator keeps its fixture root.
 	tidalcache_set_root(storage_sd_root());
@@ -4194,8 +4158,8 @@ static void home_loaded_cb(lv_event_t *e) {
 	}
 	qobuzart_set_root(root);
 
-	// Every showcase is tried again: the one that did not answer last time may
-	// well have been a one-second disconnection.
+	if (!e) tidalcache_publish_legacy();
+	tidalcache_list_badges(NULL, NULL, 0);
 	featured_reset();
 
 	// The page is rebuilt on every open, not once at startup. Everything it
@@ -4288,12 +4252,13 @@ static void list_album_menu_cb(lv_event_t *e) {
 	if (switcher_back_drag_active() || player_sheet_drag_active()) return;
 	discard_background_refresh();
 	if (list_kind == JOB_FAV_ALBUMS || list_kind == JOB_SAVED_ALBUMS) {
-		popover_item_t items[4] = {{.label = "tidal_link_local_album", .action = link_local_albums}};
+		popover_item_t items[5] = {{.label = "tidal_link_local_album", .action = link_local_albums}};
 		int count = 1;
 		if (list_kind == JOB_FAV_ALBUMS) items[count++] = (popover_item_t){.label = "tidal_group_downloads",
 			.action = toggle_download_groups, .checked = group_favourite_downloads};
 		items[count++] = (popover_item_t){.label = "tidal_download_all_albums", .action = download_all_albums};
 		items[count++] = (popover_item_t){.label = "tidal_album_refresh", .action = refresh_album_collection};
+		if (list_kind == JOB_FAV_ALBUMS) items[count++] = (popover_item_t){.label = "tidal_cleanup", .action = cleanup_albums};
 		popover_show(lv_event_get_current_target(e), items, count);
 	} else if (can_link_album_list(list_kind)) {
 		const popover_item_t item = {.label = "tidal_link_local_album", .action = link_local_albums};
@@ -4376,8 +4341,7 @@ void tidalpage_init(gui_config_t *cfg) {
 	qobuzart_set_root(storage_sd_root());
 	tidalcache_set_root(storage_sd_root());
 #endif
-	tidalcache_publish_legacy();
-	rebuild_home();
+	home_loaded_cb(NULL);
 
 	lv_obj_add_event_cb(tidal_screen, home_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
 	switcher_attach_back_gesture(tidal_screen);
