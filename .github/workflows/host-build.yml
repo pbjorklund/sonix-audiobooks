@@ -42,6 +42,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           SONIX_SMOKE_SKIP_BUILD: 1
+          SONIX_ABS_BOOK_REFRESH: 1
         run: tools/audiobookshelf-host-smoke.sh
       - name: Check single-ear PCM routing
         working-directory: ${{ github.workspace }}

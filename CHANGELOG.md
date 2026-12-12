@@ -2,6 +2,13 @@
 
 All entries here are specific to Sonix Audiobooks. The project also inherits ongoing work from [Sonix Player](https://github.com/Tartarus6/sonix-player); upstream changes are not repeated line-by-line here.
 
+## Sonix Audiobooks 1.3.1.30 (2026-12-12)
+
+- **Audiobookshelf audiobooks:** Choose **⋮ → Refresh** on the library home, book list, or search results. The current view stays in place if the request fails.
+- **Audiobookshelf podcasts:** Clear queued podcast downloads without deleting downloaded episodes or listening progress.
+- **TIDAL Downloads:** Cached lists and album matching reuse more on-card data. **Delete album files** asks before deleting audio files, including linked music files.
+- **SD card:** The file browser and download views calculate folder sizes in the background.
+
 ## Sonix Audiobooks 1.3.1.29 (2026-12-11)
 
 - **Audiobookshelf Podcast Downloads:** Open the top-right menu and choose **Remove played downloads** to remove heard episodes from all shows on the device. Sonix asks for confirmation, keeps listening progress, and leaves unheard episodes on the card.

@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "abslist.h"
+#include "abs_book_home.h"
 #include "abs_nav_cache.h"
 #include "src/system/net/network_ready.h"
 #include "audiobookshelfqueue.h"
@@ -58,7 +59,7 @@ lv_obj_t *audiobookshelf_screen;
 
 static gui_config_t *config;
 static lv_obj_t *content;
-static lv_obj_t *page_title, *pod_actions_button;
+static lv_obj_t *page_title, *actions_button;
 static lv_obj_t *search_screen, *search_field;
 static keyboard_t *search_keyboard;
 static char search_query[ABS_NAME_MAX];
@@ -80,12 +81,7 @@ static double selected_duration;
 static char filter_title[ABS_NAME_MAX]; // display name of the active filter value
 
 static abs_browse_query_t browse_query;
-typedef struct {
-	audiobookshelf_item_t items[2][ABS_HOME_PER_SHELF];
-	char covers[2][ABS_HOME_PER_SHELF][ABS_COVER_PATH_MAX];
-	int counts[2];
-} home_t;
-static home_t *home;
+static abs_book_home_t *home;
 static bool detail_from_home;
 static audiobookshelf_item_t *page_items;
 static int page_count, page_total;
@@ -141,7 +137,7 @@ typedef struct {
 	char title[ABS_NAME_MAX];
 	char episode_id[ABS_ID_MAX];
 	int page;
-	bool finished_only, background, podcast_refresh;
+	bool finished_only, background, podcast_refresh, book_refresh;
 	bool pod_local_only;
 	bool pod_keep_playing;
 	char next_episode_id[ABS_ID_MAX], next_title[ABS_NAME_MAX];
@@ -201,11 +197,15 @@ static uint32_t browse_generation = 0;
 
 typedef struct {
 	job_kind_t kind;
-	bool ok, background, podcast_refresh;
+	bool ok, background, podcast_refresh, book_refresh;
+	audiobookshelf_item_t *books;
+	int book_count, book_total;
+	bool book_overflow;
+	char book_search[ABS_NAME_MAX];
 	uint32_t generation;
 	char error[256];
 	audiobookshelf_detail_t *payload; // Owned by the GUI after handoff.
-	home_t *home;
+	abs_book_home_t *home;
 	audiobookshelf_library_t *found_libraries;
 	int found_count;
 	audiobookshelf_item_t *pod_shows;
@@ -360,8 +360,8 @@ static void top_row_label(char *out, size_t size) {
 // Superseded jobs cannot publish into a newer navigation generation.
 static void submit(const job_t *job) {
 	job_t queued = *job;
-	bool releases_page = job->kind == JOB_BROWSE || job->kind == JOB_SEARCH ||
-						 job->kind == JOB_GROUPS;
+	bool releases_page = !job->book_refresh &&
+		(job->kind == JOB_BROWSE || job->kind == JOB_SEARCH || job->kind == JOB_GROUPS);
 	pthread_mutex_lock(&job_lock);
 	queued.generation = ++browse_generation;
 	http_op_cancel(&pod_show_op); // A new browse takes priority over background cleanup.
@@ -445,11 +445,13 @@ static void open_podcast_queue_cb(lv_event_t *e) {
 	audiobookshelfqueue_open_podcasts();
 }
 
-// The libraries view, the root of the chain: the profile row on top, one
-// Downloads row, then one row per book library.
+static void show_actions(bool visible) {
+	lv_obj_set_hidden(actions_button, !visible);
+	settingsrow_title_corner_slots(page_title, config, visible ? 1 : 0);
+}
+
 static void draw_libraries(void) {
-	lv_obj_set_hidden(pod_actions_button, true);
-	settingsrow_title_corner_slots(page_title, config, 0);
+	show_actions(false);
 	view = VIEW_LIBRARIES;
 	books_list = NULL;
 	lv_label_set_text(page_title, tr("audiobookshelf"));
@@ -517,6 +519,13 @@ static bool browse_query_reset(void) {
 								 abs_browse_query_default_desc(ABS_SORT_TITLE));
 }
 
+static job_t book_home_job(void) {
+	job_t job = {.kind = JOB_HOME};
+	strcpy(job.id, library_id);
+	abs_profiles_active(job.profile_id, sizeof(job.profile_id));
+	return job;
+}
+
 static void library_clicked_cb(lv_event_t *e) {
 	int index = (int)(intptr_t)lv_event_get_user_data(e);
 	if (busy || index < 0 || index >= library_count) return;
@@ -533,9 +542,7 @@ static void library_clicked_cb(lv_event_t *e) {
 	filter_title[0] = '\0';
 	free(home);
 	home = NULL;
-	job_t job = {.kind = JOB_HOME};
-	snprintf(job.id, sizeof(job.id), "%s", library_id);
-	abs_profiles_active(job.profile_id, sizeof(job.profile_id));
+	job_t job = book_home_job();
 	draw_home();
 	run_loading(&job);
 }
@@ -730,47 +737,12 @@ static void home_cover_delete(lv_event_t *e) {
 
 static void draw_home(void) {
 	view = VIEW_HOME;
+	show_actions(true);
 	books_list = NULL;
 	lv_obj_clean(content);
 	lv_label_set_text(page_title, library_name);
 	settingsrow_action(content, "audiobookshelf_all_books", all_books_cb, NULL);
-	if (!home) return;
-	const char *names[] = {"podcast_continue_listening", "Next up in series"};
-	for (int row = 0; row < 2; row++) {
-		if (!home->counts[row]) continue;
-		settingsrow_heading(content, names[row]);
-		lv_obj_t *strip = lv_obj_create(content);
-		lv_obj_set_size(strip, lv_pct(100), 126);
-		lv_obj_set_style_bg_opa(strip, LV_OPA_TRANSP, 0);
-		lv_obj_set_style_border_width(strip, 0, 0);
-		lv_obj_set_style_pad_all(strip, 0, 0);
-		lv_obj_set_style_pad_column(strip, 10, 0);
-		lv_obj_set_flex_flow(strip, LV_FLEX_FLOW_ROW);
-		lv_obj_set_scroll_dir(strip, LV_DIR_HOR);
-		for (int i = 0; i < home->counts[row]; i++) {
-			lv_obj_t *card = lv_btn_create(strip);
-			lv_obj_set_size(card, 126, 126);
-			lv_obj_add_style(card, &theme_style_card, 0);
-			lv_obj_set_style_shadow_width(card, 0, 0);
-			lv_obj_set_style_border_width(card, 0, 0);
-			lv_obj_set_style_pad_all(card, 0, 0);
-			lv_obj_add_event_cb(card, home_book_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)(row * ABS_HOME_PER_SHELF + i));
-			cover_image_t *image = home->covers[row][i][0] ? calloc(1, sizeof(*image)) : NULL;
-			if (image && cover_load_image_file(home->covers[row][i], 126, 126, COVER_FIT_CONTAIN, image)) {
-				lv_obj_t *pic = lv_image_create(card);
-				lv_image_set_src(pic, &image->dsc);
-				lv_obj_set_style_bg_opa(card, LV_OPA_TRANSP, 0);
-				lv_obj_center(pic);
-				lv_obj_add_event_cb(pic, home_cover_delete, LV_EVENT_DELETE, image);
-			} else {
-				free(image);
-				lv_obj_t *fallback = lv_image_create(card);
-				lv_image_set_src(fallback, &icon_menu_audiobook_continue);
-				lv_obj_add_style(fallback, &theme_style_icon, 0);
-				lv_obj_center(fallback);
-			}
-		}
-	}
+	abs_book_home_draw(content, home, home_book_clicked);
 }
 
 // Sort / Filter controls (§10.2): the toolbar becomes Search / Sort / Filter.
@@ -962,6 +934,7 @@ static void group_row_bind(void *user, int index, char *title, size_t title_size
 // The group values view: the bounded projection in client pages, with the
 // §10.2 truncation and oversized-value warnings when they apply.
 static void draw_groups(void) {
+	show_actions(false);
 	view = VIEW_GROUPS;
 	static const char *const titles[] = {
 		[ABS_FILTER_AUTHOR] = "audiobookshelf_filter_authors",
@@ -1012,6 +985,7 @@ static void draw_groups(void) {
 // The filter kinds view: Authors and Series preserved next to the genre and
 // tag groups (§10.2), with a direct exit while a filter is active.
 static void draw_filters(void) {
+	show_actions(false);
 	view = VIEW_FILTERS;
 	books_list = NULL;
 	lv_obj_clean(content);
@@ -1094,7 +1068,7 @@ static void search_accept_cb(lv_event_t *e) {
 	snprintf(job.id, sizeof(job.id), "%s", library_id);
 	snprintf(job.text, sizeof(job.text), "%s", text);
 	run_loading(&job);
-	// search_query flips only with real results (publish_page under job_lock),
+	// search_query changes only when the GUI accepts a result,
 	// so a failed search leaves the previous view standing; the browse query
 	// keeps its sort and filter for the "All books" exit.
 }
@@ -1106,6 +1080,7 @@ static void search_accept_cb(lv_event_t *e) {
 // matches, instead pointing out that these controls belong to the library
 // list (§10.1).
 static void draw_books(void) {
+	show_actions(true);
 	view = VIEW_ITEMS;
 	lv_label_set_text(page_title, library_name[0] ? library_name : tr("audiobookshelf"));
 	books_list = NULL;
@@ -1168,7 +1143,7 @@ static void draw_books(void) {
 											   : "audiobookshelf_no_books"));
 	}
 
-	if (!searching && page_count > 0) {
+	if (!searching) {
 		if (browse_query.page > 0) settingsrow_action(content, "audiobookshelf_previous_page", page_nav_cb,
 													  (void *)(intptr_t)(browse_query.page - 1));
 		if ((browse_query.page + 1) * ABS_BROWSE_PAGE_LIMIT < (uint32_t)page_total)
@@ -1668,9 +1643,29 @@ static void pod_remove_played(void *user) {
 	pod_request_removal(NULL, true);
 }
 
-static void pod_actions_cb(lv_event_t *e) {
-	if (busy || pod_error) return;
+static void book_refresh(void *user) {
+	(void)user;
+	if (busy || (view != VIEW_HOME && view != VIEW_ITEMS)) return;
+	if (!wifi_connected()) { gui_notify_popup("enable_wi_fi_first"); return; }
+	job_t job = view == VIEW_HOME ? book_home_job() : (job_t){.kind = JOB_BROWSE, .query = browse_query};
+	if (view == VIEW_ITEMS && search_query[0]) {
+		job.kind = JOB_SEARCH;
+		strcpy(job.id, library_id);
+		strcpy(job.text, search_query);
+	}
+	job.book_refresh = true;
+	run_loading(&job);
+}
+
+static void actions_cb(lv_event_t *e) {
+	if (busy) return;
 	lv_obj_t *button = lv_event_get_current_target(e);
+	if (view == VIEW_HOME || view == VIEW_ITEMS) {
+		const popover_item_t item = {.label = "tidal_album_refresh", .action = book_refresh};
+		popover_show(button, &item, 1);
+		return;
+	}
+	if (pod_error) return;
 	const popover_item_t items[] = {{.label = "tidal_album_refresh", .action = pod_refresh},
 		{.label = "abs_podcast_bulk_download", .action = pod_bulk_download},
 		{.label = "abs_podcast_remove_finished", .action = pod_remove_played}};
@@ -1878,8 +1873,7 @@ static void pod_sort_menu(lv_event_t *e) {
 
 static void draw_podcasts(void) {
 	bool actions = !pod_error && (view == VIEW_POD_DOWNLOADS || view == VIEW_POD_EPISODES || view == VIEW_POD_LATEST);
-	lv_obj_set_hidden(pod_actions_button, !actions);
-	settingsrow_title_corner_slots(page_title, config, actions ? 1 : 0);
+	show_actions(actions);
 	books_list = pod_list = NULL;
 	pod_download_status_label = pod_download_ring = NULL;
 	lv_obj_clean(content);
@@ -2053,7 +2047,13 @@ static bool back_guard(void) {
 		}
 		return true;
 	}
-	// Busy blocks row actions, not Back.
+	if (busy && (view == VIEW_HOME || pending.book_refresh)) {
+		pthread_mutex_lock(&job_lock);
+		browse_generation++;
+		busy = have_pending = false;
+		pthread_mutex_unlock(&job_lock);
+		toast_busy_end();
+	}
 	if (view == VIEW_GROUPS) { draw_filters(); return true; }
 	if (view == VIEW_FILTERS) {
 		if (browse_query.filter != ABS_FILTER_NONE) all_books_cb(NULL);
@@ -2083,13 +2083,6 @@ static bool back_guard(void) {
 		return true;
 	}
 	if (view == VIEW_ITEMS) { draw_home(); return true; }
-	if (view == VIEW_HOME && busy) {
-		pthread_mutex_lock(&job_lock);
-		browse_generation++;
-		busy = false;
-		pthread_mutex_unlock(&job_lock);
-		toast_busy_end();
-	}
 	if (view != VIEW_HOME) return false;
 	draw_libraries();
 	return true;
@@ -2108,6 +2101,7 @@ static void job_done_async(void *user) {
 	if (stale && done.kind != JOB_LINK) {
 		audiobookshelf_detail_free(done.payload);
 		free(done.home);
+		free(done.books);
 		free(done.pod_shows);
 		free(done.pod_episodes);
 		free(done.pod_detail);
@@ -2229,6 +2223,7 @@ static void job_done_async(void *user) {
 	}
 
 	if (!done.ok) {
+		if (done.book_refresh) { gui_notify_popup("audiobookshelf_request_failed"); return; }
 		if (done.kind == JOB_LIBRARIES && lv_screen_active() == audiobookshelf_screen) {
 			draw_libraries();
 			if (done.error[0]) show_note_text(done.error);
@@ -2248,6 +2243,7 @@ static void job_done_async(void *user) {
 		return;
 	}
 
+	int scroll = done.book_refresh ? lv_obj_get_scroll_y(content) : 0;
 	switch (done.kind) {
 	case JOB_TEST:
 		// A validation that succeeded while the editor was up steps back to
@@ -2267,6 +2263,12 @@ static void job_done_async(void *user) {
 		break;
 	case JOB_BROWSE:
 	case JOB_SEARCH:
+		free(page_items);
+		page_items = done.books;
+		page_count = done.book_count;
+		page_total = done.book_total;
+		search_overflow = done.book_overflow;
+		strcpy(search_query, done.book_search);
 		draw_books();
 		break;
 	case JOB_GROUPS:
@@ -2295,27 +2297,7 @@ static void job_done_async(void *user) {
 	default:
 		break;
 	}
-}
-
-// Publishes a completed browse/search page under job_lock. §10.2 ownership:
-// the GUI takes the heap page only when the job's generation still matches;
-// a cancelled or superseded page is freed right here on the worker path. The
-// previous published page is never touched from this side -- submit() already
-// released it before this job began.
-static void publish_page(audiobookshelf_item_t *buffer, int count, int total, bool overflow,
-						 uint32_t generation, const char *search_text) {
-	pthread_mutex_lock(&job_lock);
-	if (generation != browse_generation) {
-		pthread_mutex_unlock(&job_lock);
-		free(buffer);
-		return;
-	}
-	page_items = buffer;
-	page_count = count;
-	page_total = total;
-	search_overflow = overflow;
-	snprintf(search_query, sizeof(search_query), "%s", search_text ? search_text : "");
-	pthread_mutex_unlock(&job_lock);
+	if (done.book_refresh) lv_obj_scroll_to_y(content, scroll, LV_ANIM_OFF);
 }
 
 static void pod_covers_ready(void *user) {
@@ -2336,7 +2318,8 @@ static void *worker_main(void *user) {
 		pthread_mutex_unlock(&job_lock);
 
 		// Network calls run unlocked; the result is published under job_lock.
-		job_result_t done = {.kind = job.kind, .background = job.background, .generation = job.generation, .podcast_refresh = job.podcast_refresh};
+		job_result_t done = {.kind = job.kind, .background = job.background, .generation = job.generation,
+			.podcast_refresh = job.podcast_refresh, .book_refresh = job.book_refresh};
 		abs_nav_key_t key = pod_key(&job);
 		char dl_resume_file[1280] = "";
 		double dl_seconds = 0;
@@ -2523,6 +2506,7 @@ static void *worker_main(void *user) {
 			if (done.home && audiobookshelf_browse_credentials(&auth)) {
 				if ((!job.profile_id[0] || !strcmp(auth.profile_id, job.profile_id)) &&
 					audiobookshelf_home(&auth, job.id, done.home->items, done.home->counts)) {
+					done.ok = true;
 					for (int row = 0; row < 2; row++) for (int i = 0; i < done.home->counts[row]; i++) {
 						pthread_mutex_lock(&job_lock);
 						bool current = browse_generation == job.generation;
@@ -2534,7 +2518,8 @@ static void *worker_main(void *user) {
 				}
 				abs_profiles_snapshot_wipe(&auth);
 			}
-			done.ok = true;
+			if (!done.ok && job.book_refresh) { free(done.home); done.home = NULL; }
+			if (!job.book_refresh) done.ok = true; // Initial shelves are optional.
 		} else if (job.kind == JOB_BROWSE) {
 			audiobookshelf_item_t *buffer = calloc(ABS_BROWSE_PAGE_LIMIT, sizeof(*buffer));
 			if (!buffer) snprintf(done.error, sizeof(done.error), "%s", tr("out_of_memory"));
@@ -2542,7 +2527,9 @@ static void *worker_main(void *user) {
 				int total = 0;
 				int count = audiobookshelf_browse(&job.query, buffer, ABS_BROWSE_PAGE_LIMIT, &total);
 				if (count >= 0) {
-					publish_page(buffer, count, total, false, job.generation, "");
+					done.books = buffer;
+					done.book_count = count;
+					done.book_total = total;
 					done.ok = true;
 				} else free(buffer);
 			}
@@ -2555,7 +2542,10 @@ static void *worker_main(void *user) {
 				int count = audiobookshelf_search_ex(job.id, job.text, buffer,
 													 ABS_SEARCH_DISPLAY_LIMIT, &more);
 				if (count >= 0) {
-					publish_page(buffer, count, count, more, job.generation, job.text);
+					done.books = buffer;
+					done.book_count = count;
+					done.book_overflow = more;
+					strcpy(done.book_search, job.text);
 					done.ok = true;
 				} else free(buffer);
 			}
@@ -2678,7 +2668,7 @@ static void *worker_main(void *user) {
 		if (payload) *payload = done;
 		bool delivered = payload && gui_post(job_done_async, payload);
 		if (!delivered) {
-			free(payload); free(done.found_libraries); free(done.home);
+			free(payload); free(done.found_libraries); free(done.home); free(done.books);
 			free(done.pod_shows); free(done.pod_episodes); free(done.pod_detail); free(done.removal.episodes);
 			audiobookshelf_detail_free(done.payload);
 		}
@@ -2795,17 +2785,17 @@ void audiobookshelfpage_init(gui_config_t *cfg) {
 	audiobookshelf_screen = lv_obj_create(NULL);
 	content = settingsrow_page(audiobookshelf_screen, cfg, "audiobookshelf");
 	page_title = settingsrow_page_title(audiobookshelf_screen);
-	pod_actions_button = lv_btn_create(audiobookshelf_screen);
-	lv_obj_set_size(pod_actions_button, 56, 56);
-	lv_obj_set_style_bg_opa(pod_actions_button, LV_OPA_TRANSP, 0);
-	lv_obj_set_style_border_width(pod_actions_button, 0, 0);
-	lv_obj_set_style_shadow_width(pod_actions_button, 0, 0);
-	lv_obj_align(pod_actions_button, LV_ALIGN_TOP_RIGHT, -cfg->padding, cfg->padding + cfg->top_bar_height);
-	lv_obj_t *actions_icon = lv_image_create(pod_actions_button);
+	actions_button = lv_btn_create(audiobookshelf_screen);
+	lv_obj_set_size(actions_button, 56, 56);
+	lv_obj_set_style_bg_opa(actions_button, LV_OPA_TRANSP, 0);
+	lv_obj_set_style_border_width(actions_button, 0, 0);
+	lv_obj_set_style_shadow_width(actions_button, 0, 0);
+	lv_obj_align(actions_button, LV_ALIGN_TOP_RIGHT, -cfg->padding, cfg->padding + cfg->top_bar_height);
+	lv_obj_t *actions_icon = lv_image_create(actions_button);
 	lv_image_set_src(actions_icon, &icon_ellipsis_vertical);
 	lv_obj_add_style(actions_icon, &theme_style_icon, 0);
 	lv_obj_center(actions_icon);
-	lv_obj_add_event_cb(pod_actions_button, pod_actions_cb, LV_EVENT_CLICKED, NULL);
+	lv_obj_add_event_cb(actions_button, actions_cb, LV_EVENT_CLICKED, NULL);
 	audiobookshelfprofiles_delegate_t profiles_delegate = {
 		.on_selected = profile_selected_cb,
 		.on_validate = validate_profile_cb,

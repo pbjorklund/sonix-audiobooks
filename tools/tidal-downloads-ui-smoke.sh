@@ -669,7 +669,7 @@ assert sum(p[i+2] > 150 and p[i+2] > 2*p[i] for i in ((600*y+x)*3 for y in range
     assert_label fixture-album-tracks 'Fixture Track 21'
     cmp "$WORK/before-download-browse.log" "$WORK/mock.log"
     click 430 88
-    click 245 164
+    click 245 228 # Refresh is below Delete album files.
     sleep 1
     shot fixture-album-refreshed
     assert_label fixture-album-refreshed 'Fixture Track 21'

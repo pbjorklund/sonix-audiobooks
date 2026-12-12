@@ -453,7 +453,10 @@ class Handler(BaseHTTPRequestHandler):
                             {"id": "continue-series", "type": "book", "entities": [sequel]}])
             return
         if path.startswith("/api/libraries/") and path.endswith("/items"):
-            self.serve_items(progress)
+            if (self.media_dir / "fail-book-catalogue").is_file():
+                self.send_error_json("catalogue unavailable", 503)
+            else:
+                self.serve_items(progress)
             return
         if path.startswith("/api/libraries/") and path.endswith("/recent-episodes"):
             self.serve_recent_episodes(progress)
@@ -553,12 +556,8 @@ class Handler(BaseHTTPRequestHandler):
         if limit:
             ordered = ordered[page * limit:(page + 1) * limit]
 
-        results = []
-        for row in ordered:
-            wire = self.wire_row(row, progress)
-            results.append(wire)
         envelope = {
-            "results": results,
+            "results": [self.wire_row(row, progress) for row in ordered],
             "total": total,
             "limit": limit,
             "page": page,
@@ -575,7 +574,8 @@ class Handler(BaseHTTPRequestHandler):
     def wire_row(self, row, progress):
         media = {
             "coverPath": row["cover_path"],
-            "metadata": {"title": row["title"], "authorName": row["author_name"]},
+            "metadata": {"title": "Refreshed Journey" if row["id"] == "mock-book" and
+                         (self.media_dir / "rename-mock-book").is_file() else row["title"], "authorName": row["author_name"]},
         }
         if row["kind"] == "book":
             media["duration"] = row["duration"]

@@ -205,8 +205,8 @@ Xvfb -nolisten unix -listen tcp -ac -displayfd 3 -screen 0 600x900x24 \
 	>"$WORK/xvfb.stdout" 2>"$WORK/xvfb.log" 3>"$DISPLAY_FILE" &
 XVFB_PID=$!
 wait_for "Xvfb" 50 test -s "$DISPLAY_FILE"
-export DISPLAY="localhost:$(cat "$DISPLAY_FILE")"
-export SDL_VIDEODRIVER=x11
+DISPLAY="localhost:$(cat "$DISPLAY_FILE")"
+export DISPLAY SDL_VIDEODRIVER=x11
 
 (
 	cd "$RUN"
@@ -249,10 +249,7 @@ else
 	wait_for "lh(22)=29" 100 grep -q "fonts: size 22 line height 29$" "$WORK/player.log"
 fi
 
-# §11.5: the server-qualified download/cover cache root hash. The mock server
-# URL is already in normalized form, so this shell's hash matches the player's
-# byte for byte -- it is both the download destination prefix and the cover
-# cache file name's server half.
+# The normalized server URL keys the download and cover cache paths.
 ABS_HASH=$(printf '%s' "http://127.0.0.1:$PORT" | sha256sum | cut -c1-12)
 
 if [[ "$EXISTING" == 1 ]]; then
@@ -269,10 +266,13 @@ if [[ "$LARGE_TEXT" == 0 ]]; then
 	click 75 370 2      # first cover opens existing book detail
 	grep -q 'GET /api/items/mock-book?expanded=1' "$WORK/progress.requests" || fail "shelf cover did not open book detail"
 	click 43 88 2      # detail Back returns to home
+	if [[ ${SONIX_ABS_BOOK_REFRESH:-0} == 1 ]]; then
+		need tesseract; source "$ROOT/tools/audiobookshelf-book-refresh-check.sh"
+		refresh_books "GET /api/libraries/mock-library/personalized?limit=4 "
+	fi
 fi
 click 240 200 2       # home -> All books
-# §10.2 toolbar: Search / Sort / Filter. Authors and Series live inside the
-# Filter page now; the group values keep their rows (first row centre y=200).
+# Search / Sort / Filter toolbar.
 click 390 180 2       # Filter toolbar -> filter kinds
 scrot "$WORK/filter-kinds.png"
 if [[ "$LARGE_TEXT" == 0 ]]; then
@@ -280,6 +280,7 @@ if [[ "$LARGE_TEXT" == 0 ]]; then
 	grep -q 'GET /api/libraries/mock-library/items?.*filter=progress.YXVkaW8taW4tcHJvZ3Jlc3M%3D ' \
 		"$WORK/progress.requests" || fail "Continue listening did not request server progress"
 	scrot "$WORK/continue-listening.png"
+	if [[ ${SONIX_ABS_BOOK_REFRESH:-0} == 1 ]]; then check_book_refresh; fi
 	click 43 88 1     # Back from Continue listening returns to the unfiltered library
 	test "$(grep 'GET /api/libraries/mock-library/items?' "$WORK/progress.requests" | tail -1 | cut -d' ' -f2 | sed 's/.*&filter=//')" = '' || \
 		fail "Back did not clear the progress filter"
@@ -309,8 +310,7 @@ scrot "$WORK/search-keyboard.png"
 click 390 680 0.2     # m on keyboard
 click 430 754 2       # submit search
 scrot "$WORK/search-results.png"
-# §10.1/§10.5 wire contract: the search asks for the 101-match probe (never a
-# displayed 100), while authors/series filters keep their exact encodings.
+if [[ "$LARGE_TEXT" == 0 && ${SONIX_ABS_BOOK_REFRESH:-0} == 1 ]]; then refresh_books "GET /api/libraries/mock-library/search?q=m&limit=101 "; fi
 grep -q '/search?q=m&limit=101' "$WORK/progress.requests" || fail "search did not reach server"
 grep -q 'filter=authors.YXV0aG9yLTE' "$WORK/progress.requests" || fail "author filter missing"
 grep -q 'sort=sequence.*filter=series.c2VyaWVzLTE' "$WORK/progress.requests" || fail "series order/filter missing"
