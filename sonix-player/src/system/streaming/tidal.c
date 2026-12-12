@@ -1323,8 +1323,8 @@ static int favorites(const char *kind, int offset, reader_fn read, void *out, in
 		return -1;
 	}
 	char url[768];
-	snprintf(url, sizeof(url), "%s/users/%s/favorites/%s?countryCode=%s&limit=%d&offset=%d&order=DATE&orderDirection=DESC",
-			 api_url, user_id, kind, country(), max, offset);
+	snprintf(url, sizeof(url), "%s/users/%s/favorites/%s?countryCode=%s&limit=%d&offset=%d&order=DATE&orderDirection=%s",
+			 api_url, user_id, kind, country(), max, offset, read ? "DESC" : "ASC");
 	if (read) return fetch_list(url, read, out, max);
 	char *body = NULL;
 	json_doc_t doc;

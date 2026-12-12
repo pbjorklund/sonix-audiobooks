@@ -18,5 +18,6 @@ for button in cancel ok; do
     read -r x y < <(awk -v b="$button" '/CONFIRMDUMP/ && $(NF-2)==b {split($(NF-1), x, "="); split($NF, y, "="); last=x[2] " " y[2]} END {print last}' "$WORK/player.log")
     click "$x" "$y"
 done
+[[ $(grep -c 'GET /users/1/favorites/albums?.*orderDirection=ASC' "$WORK/mock.log") == 3 ]]
 [[ ! -e $first && ! -e $second && ! -e $CARD/.local/tidal-cache/21.keep && ! -e $CARD/.local/tidal-cache/22.keep ]]
 printf 'TIDAL favourites, album refresh, cleanup cancellation and confirmed SD removal passed.\n'

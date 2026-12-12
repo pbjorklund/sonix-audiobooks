@@ -51,6 +51,11 @@ int main(int argc, char **argv) {
 	assert(tidalsaved_snapshot_load(root,"1:SE",1,out,2,&more,cursor)==-1);
 	long albums[] = {12, 13, 14};
 	bool seen[3];
+	assert(sqlite3_open_v2(db, &legacy, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK);
+	assert(sqlite3_exec(legacy, "INSERT INTO album_lists_v1(scope,list,pos,id) VALUES('prior',1,0,'13')", NULL, NULL, NULL) == SQLITE_OK);
+	sqlite3_close(legacy);
+	assert(tidalsaved_favourite_history(root, "prior", NULL, 0, albums, seen, 3));
+	assert(!seen[0] && seen[1] && !seen[2]);
 	assert(tidalsaved_favourite_history(root, "1:SE", &albums[2], 1, albums, seen, 3));
 	assert(seen[0] && !seen[1] && seen[2]);
 	assert(tidalsaved_favourite_history(root, "2:SE", NULL, 0, albums, seen, 3));

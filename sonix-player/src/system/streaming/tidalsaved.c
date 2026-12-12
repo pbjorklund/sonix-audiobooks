@@ -36,6 +36,8 @@ static sqlite3 *open_db(const char *root, bool write) {
 	return db;
 }
 
+static bool snapshot_schema(sqlite3 *db);
+
 static bool history_schema(sqlite3 *db) {
 	return sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS favourite_history("
 		"scope TEXT, album INTEGER, PRIMARY KEY(scope,album))", NULL, NULL, NULL) == SQLITE_OK;
@@ -53,7 +55,7 @@ bool tidalsaved_favourite_history(const char *root, const char *scope, const lon
 	if (!scope || !*scope) return false;
 	sqlite3 *db = open_db(root, true);
 	if (!db) return false;
-	bool ok = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK && history_schema(db);
+	bool ok = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK && snapshot_schema(db) && remember_snapshot(db);
 	const char *sql[] = {"INSERT OR IGNORE INTO favourite_history VALUES(?,?)",
 		"SELECT 1 FROM favourite_history WHERE scope=? AND album=?"};
 	for (int query = 0; ok && query < 2; query++) {

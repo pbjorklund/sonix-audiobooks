@@ -2,7 +2,7 @@
 
 All entries here are specific to Sonix Audiobooks. The project also inherits ongoing work from [Sonix Player](https://github.com/Tartarus6/sonix-player); upstream changes are not repeated line-by-line here.
 
-## Sonix Audiobooks 1.3.1.31 (2026-12-12)
+## Sonix Audiobooks 1.3.1.32 (2026-12-12)
 
 ### Remove unfavourited albums from the SD card
 
@@ -12,6 +12,7 @@ Connect to Wi-Fi and open **TIDAL → Favourite albums → ⋮ → Remove unfavo
 - Linked personal files and playlist-only downloads stay on the card. The separate **Delete album files** command still has different rules and can delete linked music.
 - Stop playback and let downloads finish first. Sonix checks the list and card again after confirmation. It stops if it cannot verify the list or if the selection changes. The check supports up to 5,000 favourites and 5,000 candidate tracks. Deletion works one track at a time, so a card error can leave a partly removed album.
 - The new menu and confirmation are available in all 12 player languages.
+- The cleanup reads favourites oldest first to avoid overlapping pages observed in newest-first results. Browsing still shows the newest albums first. Sonix refuses to delete files if TIDAL returns duplicate IDs or incomplete pages.
 
 ### Faster browsing
 
