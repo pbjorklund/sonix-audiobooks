@@ -585,7 +585,7 @@ if [[ ${SONIX_PODCAST_SMOKE_ART:-0} == 1 ]]; then
     sidecar=$(find "$CARD/Podcast/ABS" -name .abs-show.jpg -print -quit)
     cmp "$WORK/media/podcast-cover.jpg" "$sidecar"
     # Prove the offline player reads the download's art, not the browse cache.
-    rm "$CARD"/.local/abs-cover-cache/*-detail.jpg
+    rm "$CARD"/.local/abs-cover-cache/*.jpg
 fi
 kill "$PLAYER"; wait "$PLAYER" || true; PLAYER=
 if [[ ${SONIX_PODCAST_SMOKE_SYNC:-0} == 1 ]]; then

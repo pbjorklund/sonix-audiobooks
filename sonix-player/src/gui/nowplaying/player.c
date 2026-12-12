@@ -3323,10 +3323,10 @@ static void refresh_cover(const char *filepath) {
 	char art[sizeof(cover_shown_path)];
 	bool abs_episode = abs_episode_playback_identity(filepath, &episode);
 	if (abs_episode) {
-		// Never let a stream slot borrow a picture from .local or keep the
-		// previous track's picture while its own show art is resolved.
+		// Use only artwork for this show, including shelf art reused by episode detail.
 		if ((!abs_episode_stream_owns(filepath) && abs_episode_local_cover(filepath, art, sizeof(art))) ||
-			abs_cover_cached(episode.server, episode.show, art, sizeof(art))) filepath = art;
+			abs_cover_cached(episode.server, episode.show, art, sizeof(art)) ||
+			abs_cover_cached_shelf(episode.server, episode.show, art, sizeof(art))) filepath = art;
 		else filepath = NULL;
 	}
 	snprintf(cover_shown_path, sizeof(cover_shown_path), "%s", filepath ? filepath : "");

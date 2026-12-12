@@ -2,7 +2,7 @@
 
 All entries here are specific to Sonix Audiobooks. The project also inherits ongoing work from [Sonix Player](https://github.com/Tartarus6/sonix-player); upstream changes are not repeated line-by-line here.
 
-## Sonix Audiobooks 1.3.1.32 (2026-12-12)
+## Sonix Audiobooks 1.3.1.33 (2026-12-12)
 
 ### Remove unfavourited albums from the SD card
 
@@ -19,7 +19,7 @@ Connect to Wi-Fi and open **TIDAL → Favourite albums → ⋮ → Remove unfavo
 - **TIDAL Downloads:** Artists, albums, tracks and download badges share a sorted index. Sonix builds it during the existing startup scan instead of repeatedly opening the same files on the card. It skips unnecessary file checks on cards without older loose downloads.
 - **TIDAL discovery:** New releases, Most streamed and Recommended can display recently viewed results immediately while checking for updates in the background. Each list has a separate cache for the signed-in account.
 - **Audiobookshelf books:** Shelves appear before missing covers finish loading. Artwork updates keep your scroll position.
-- **Audiobookshelf podcasts:** Shows and Latest episodes reuse account and listening progress data within each request. Lists appear before routine played-file cleanup. Downloaded shows do fewer card and database reads, scrolling avoids redundant row updates, and episode details can use cached show artwork.
+- **Audiobookshelf podcasts:** Shows and Latest episodes reuse account and listening progress data within each request. Lists appear before routine played-file cleanup. Downloaded shows do fewer card and database reads, scrolling avoids redundant row updates, and episode details can use cached show artwork. Now Playing also uses that artwork when a streamed episode has no full-size cover.
 
 ### Known limits
 
