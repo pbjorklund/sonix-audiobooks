@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "src/system/net/http.h"
+
 // Tidal.
 //
 // Same shape as qobuz.h -- search, browse, ask for a track's address, write to
@@ -176,6 +178,8 @@ void tidal_logout(void);
 // Why the last call failed, already in a form fit to display. Empty on success.
 // Per thread, like http_last_error().
 const char *tidal_last_error(void);
+// This thread’s last API GET status. Zero if no response arrived.
+int tidal_last_read_status(void);
 
 // --- device code login -----------------------------------------------------
 
@@ -267,7 +271,7 @@ typedef struct {
 // five hundred characters each). The caller allocates it, and it must not go on
 // the stack of a small thread.
 bool tidal_track_stream(long track_id, tidal_stream_t *out);
-bool tidal_track_stream_quality(long track_id, int requested_quality, tidal_stream_t *out);
+bool tidal_track_stream_quality(long track_id, int requested_quality, tidal_stream_t *out, http_op_t *op);
 
 // The URL of a DASH segment: `media_template` with $Number$ substituted. False
 // when it does not fit.

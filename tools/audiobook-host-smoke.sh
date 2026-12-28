@@ -159,6 +159,14 @@ cat >"$ASOUND" <<'EOF'
 pcm.!default {
   type null
 }
+# The player can detect a host USB sound card. Keep its requested PCM name
+# across parts instead of falling back to a differently named null device.
+pcm.plughw {
+  @args [ CARD DEV ]
+  @args.CARD { type string }
+  @args.DEV { type integer }
+  type null
+}
 ctl.!default {
   type hw
   card 0
@@ -188,7 +196,8 @@ Xvfb -nolisten unix -listen tcp -ac -displayfd 3 -screen 0 600x900x24 \
 	>"$WORK/xvfb.stdout" 2>"$WORK/xvfb.log" 3>"$DISPLAY_FILE" &
 XVFB_PID=$!
 wait_for "Xvfb display assignment" 50 test -s "$DISPLAY_FILE"
-export DISPLAY="localhost:$(cat "$DISPLAY_FILE")" SDL_VIDEODRIVER=x11
+DISPLAY="localhost:$(<"$DISPLAY_FILE")"
+export DISPLAY SDL_VIDEODRIVER=x11
 
 start_player first-run
 

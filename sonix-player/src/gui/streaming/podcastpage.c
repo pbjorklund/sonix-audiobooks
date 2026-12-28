@@ -22,6 +22,7 @@
 #include "src/gui/streaming/qobuzart.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/download_progress.h"
+#include "downloadqueue.h"
 #include "src/gui/shell/spinner.h"
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/tabbar.h"
@@ -2141,48 +2142,46 @@ static void row_menu_cb(lv_event_t *e) {
 }
 
 // ---------------------------------------------------------------------------
-// keeping an episode: the card that follows the download
-// ---------------------------------------------------------------------------
-
-#define DL_POLL_MS 250
-
-static lv_obj_t *dl_veil;
-static lv_obj_t *dl_name;
-static lv_obj_t *dl_ring;
-static lv_obj_t *dl_amount;
-static lv_obj_t *dl_title;
+// Keep the selected feed metadata while the listener browses elsewhere.
 static lv_timer_t *dl_timer;
-
-// The episodes waiting their turn: podcastdl.h keeps one at a time, so the
-// ones chosen together go down one after the other behind the same card.
 static podcast_episode_t *dl_queue;
-static int dl_queue_count;
-static int dl_queue_next;
-static int dl_queue_done;
-static int dl_queue_failed;
+static int dl_queue_count, dl_queue_next, dl_queue_done, dl_queue_failed;
 static bool dl_queue_cancelled;
+static unsigned dl_revision;
 static char dl_feed_title[PODCAST_TITLE_MAX];
+static char dl_feed_author[PODCAST_AUTHOR_MAX];
+static char dl_feed_image[PODCAST_URL_MAX];
 
-static void dl_close(void) {
-	lv_timer_pause(dl_timer);
-	download_progress_set(dl_ring, DOWNLOAD_PROGRESS_HIDDEN);
-	lv_obj_set_hidden(dl_veil, true);
-	power_hold_screen_on(false);
+int podcastpage_downloads(unsigned *revision, int *percent) {
+	*revision = dl_revision;
+	*percent = DOWNLOAD_PROGRESS_HIDDEN;
+	if (!dl_queue) return 0;
+	long long done, total;
+	podcastdl_state(&done, &total);
+	*percent = download_progress_percent(done, total);
+	return dl_queue_count - dl_queue_next + 1;
 }
 
-// "12.4 / 58.0 MB", or the bytes alone when the server gave no length.
-static void dl_paint(long long done, long long total) {
-	double done_mb = (double)done / (1024.0 * 1024.0);
-	int percent = download_progress_percent(done, total);
-	download_progress_set(dl_ring, percent);
-	if (percent >= 0) {
-		lv_label_set_text_fmt(dl_amount, "%.1f / %.1f MB \xC2\xB7 %d%%", done_mb, (double)total / (1024.0 * 1024.0), percent);
+const char *podcastpage_download_title(unsigned revision, int index) {
+	int pos = dl_queue_next - 1 + index;
+	return dl_queue && revision == dl_revision && index >= 0 && pos >= 0 && pos < dl_queue_count ? dl_queue[pos].title : NULL;
+}
+
+void podcastpage_cancel_download(unsigned revision, int index, bool all) {
+	if (!podcastpage_download_title(revision, index)) return;
+	if (all || !index) {
+		dl_queue_cancelled = all;
+		podcastdl_cancel();
 	} else {
-		lv_label_set_text_fmt(dl_amount, "%.1f MB", done_mb);
+		int pos = dl_queue_next - 1 + index;
+		--dl_queue_count;
+		memmove(dl_queue + pos, dl_queue + pos + 1, (size_t)(dl_queue_count - pos) * sizeof(*dl_queue));
+		dl_revision++;
 	}
 }
 
 static void dl_queue_free(void) {
+	dl_revision++;
 	free(dl_queue);
 	dl_queue = NULL;
 	dl_queue_count = 0;
@@ -2197,19 +2196,11 @@ static bool dl_start_next(void) {
 		if (podcastdl_exists(episode, dl_feed_title)) {
 			continue;
 		}
-		if (!podcastdl_start(episode, dl_feed_title, browsing_author, browsing_image)) {
+		if (!podcastdl_start(episode, dl_feed_title, dl_feed_author, dl_feed_image)) {
 			dl_queue_failed++;
 			continue;
 		}
-		lv_label_set_text(dl_name, episode->title);
-		if (dl_queue_count > 1) {
-			char count[48];
-			snprintf(count, sizeof(count), tr("podcast_download_count"), dl_queue_next, dl_queue_count);
-			lv_label_set_text_fmt(dl_title, "%s \xC2\xB7 %s", tr("podcast_downloading"), count);
-		} else {
-			lv_label_set_text(dl_title, tr("podcast_downloading"));
-		}
-		dl_paint(0, 0);
+		dl_revision++;
 		return true;
 	}
 	return false;
@@ -2239,7 +2230,6 @@ static void dl_poll_cb(lv_timer_t *timer) {
 	(void)timer;
 	long long done = 0, total = 0;
 	podcastdl_state_t state = podcastdl_state(&done, &total);
-	dl_paint(done, total);
 	if (state == PODCASTDL_RUNNING) {
 		return;
 	}
@@ -2248,87 +2238,20 @@ static void dl_poll_cb(lv_timer_t *timer) {
 		dl_queue_done++;
 	} else if (state == PODCASTDL_FAILED) {
 		dl_queue_failed++;
-	} else if (state == PODCASTDL_CANCELLED) {
-		dl_queue_cancelled = true;
 	}
 	if (dl_start_next()) {
 		return;
 	}
-	dl_close();
+	lv_timer_pause(dl_timer);
 	dl_report();
 	dl_queue_free();
-}
-
-static void dl_cancel_cb(lv_event_t *e) {
-	(void)e;
-	dl_queue_cancelled = true;
-	podcastdl_cancel();
-	lv_label_set_text(dl_amount, tr("podcast_download_cancelling"));
-}
-
-static void dl_build(gui_config_t *cfg) {
-	dl_veil = lv_obj_create(lv_layer_top());
-	lv_obj_set_size(dl_veil, lv_pct(100), lv_pct(100));
-	lv_obj_set_style_bg_color(dl_veil, lv_color_black(), 0);
-	lv_obj_set_style_bg_opa(dl_veil, LV_OPA_60, 0);
-	lv_obj_set_style_border_width(dl_veil, 0, 0);
-	lv_obj_set_style_radius(dl_veil, 0, 0);
-	lv_obj_set_scrollable(dl_veil, false);
-	lv_obj_set_clickable(dl_veil, true);
-	lv_obj_set_hidden(dl_veil, true);
-
-	lv_obj_t *card = lv_obj_create(dl_veil);
-	lv_obj_set_size(card, cfg->screen_width - 2 * cfg->padding, LV_SIZE_CONTENT);
-	lv_obj_add_style(card, &theme_style_card, 0);
-	lv_obj_set_style_radius(card, 16, 0);
-	lv_obj_set_style_border_width(card, 0, 0);
-	lv_obj_set_style_shadow_width(card, 0, 0);
-	lv_obj_set_style_pad_all(card, 20, 0);
-	lv_obj_set_style_pad_row(card, 14, 0);
-	lv_obj_set_scrollable(card, false);
-	lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
-	lv_obj_align(card, LV_ALIGN_CENTER, 0, cfg->top_bar_height / 2);
-
-	dl_title = lv_label_create(card);
-	lv_label_set_text(dl_title, tr("podcast_downloading"));
-	lv_obj_add_style(dl_title, &theme_style_text, 0);
-	lv_obj_set_style_text_font(dl_title, &font_ui_24, 0);
-
-	dl_name = lv_label_create(card);
-	lv_label_set_long_mode(dl_name, LV_LABEL_LONG_DOT);
-	lv_obj_set_width(dl_name, lv_pct(100));
-	lv_obj_set_style_max_height(dl_name, 2 * lv_font_get_line_height(&font_ui_20), 0);
-	lv_obj_add_style(dl_name, &theme_style_text_dim, 0);
-	lv_obj_set_style_text_font(dl_name, &font_ui_20, 0);
-
-	dl_ring = download_progress_create(card, 48);
-
-	dl_amount = lv_label_create(card);
-	lv_obj_add_style(dl_amount, &theme_style_text_dim, 0);
-	lv_obj_set_style_text_font(dl_amount, &font_ui_18, 0);
-
-	lv_obj_t *cancel = lv_btn_create(card);
-	lv_obj_set_size(cancel, lv_pct(100), 56);
-	lv_obj_set_style_radius(cancel, LV_RADIUS_CIRCLE, 0);
-	lv_obj_set_style_shadow_width(cancel, 0, 0);
-	lv_obj_set_style_border_width(cancel, 0, 0);
-	lv_obj_set_style_bg_color(cancel, theme()->surface_pressed, 0);
-	lv_obj_add_event_cb(cancel, dl_cancel_cb, LV_EVENT_CLICKED, NULL);
-	lv_obj_t *cancel_label = lv_label_create(cancel);
-	lv_label_set_text(cancel_label, tr("cancel"));
-	lv_obj_set_style_text_font(cancel_label, &font_ui_22, 0);
-	lv_obj_set_style_text_color(cancel_label, theme()->text_primary, 0);
-	lv_obj_center(cancel_label);
-
-	dl_timer = lv_timer_create(dl_poll_cb, DL_POLL_MS, NULL);
-	lv_timer_pause(dl_timer);
 }
 
 void podcastpage_feed_download_many(const int *indices, int count, const char *feed_title) {
 	if (!indices || count <= 0) {
 		return;
 	}
-	// One queue at a time: while it runs, its card covers the page.
+	// One native feed queue at a time.
 	if (dl_queue || podcastdl_busy()) {
 		toast_error(tr("podcast_download_failed"));
 		return;
@@ -2339,22 +2262,24 @@ void podcastpage_feed_download_many(const int *indices, int count, const char *f
 		return;
 	}
 	dl_queue_count = 0;
-	bool all_there = true;
+	bool selected = false;
 	for (int i = 0; i < count; i++) {
 		if (indices[i] < 0 || indices[i] >= feed_count) {
 			continue;
 		}
-		dl_queue[dl_queue_count] = result_episodes[indices[i]];
-		all_there = all_there && podcastdl_exists(&dl_queue[dl_queue_count], feed_title);
-		dl_queue_count++;
+		selected = true;
+		if (!podcastdl_exists(&result_episodes[indices[i]], feed_title))
+			dl_queue[dl_queue_count++] = result_episodes[indices[i]];
 	}
 	snprintf(dl_feed_title, sizeof(dl_feed_title), "%s", feed_title ? feed_title : "");
+	snprintf(dl_feed_author, sizeof(dl_feed_author), "%s", browsing_author);
+	snprintf(dl_feed_image, sizeof(dl_feed_image), "%s", browsing_image);
 	dl_queue_next = 0;
 	dl_queue_done = 0;
 	dl_queue_failed = 0;
 	dl_queue_cancelled = false;
-	if (dl_queue_count > 0 && all_there) {
-		toast_plain(tr(dl_queue_count == 1 ? "podcast_already_downloaded" : "podcast_all_already_downloaded"));
+	if (selected && !dl_queue_count) {
+		toast_plain(tr(count == 1 ? "podcast_already_downloaded" : "podcast_all_already_downloaded"));
 		dl_queue_free();
 		return;
 	}
@@ -2364,9 +2289,7 @@ void podcastpage_feed_download_many(const int *indices, int count, const char *f
 		return;
 	}
 
-	lv_obj_set_hidden(dl_veil, false);
-	lv_obj_move_foreground(dl_veil);
-	power_hold_screen_on(true);
+	downloadqueue_open();
 	lv_timer_reset(dl_timer);
 	lv_timer_resume(dl_timer);
 }
@@ -3974,7 +3897,8 @@ void podcastpage_init(gui_config_t *cfg) {
 	build_settings_page(cfg);
 	podcastcard_init(cfg);
 	podcastopml_init(cfg);
-	dl_build(cfg);
+	dl_timer = lv_timer_create(dl_poll_cb, 250, NULL);
+	lv_timer_pause(dl_timer);
 	build_busy_layer();
 	podcastcache_set_slow_start_cb(NULL);
 

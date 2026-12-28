@@ -10,6 +10,16 @@
 #include "wifi.h"
 #endif
 
+// A powered radio can acquire an address after the last Wi-Fi notification.
+// A disabled one can sleep until the next toggle. Hosts simulate a late link.
+static inline bool network_enabled(void) {
+#ifdef HOST_BUILD
+	return true;
+#else
+	return wifi_get_enabled();
+#endif
+}
+
 // A local readiness check, never a DNS probe or an HTTP request.
 static inline bool network_ready(void) {
 #ifdef HOST_BUILD
@@ -17,7 +27,7 @@ static inline bool network_ready(void) {
 	return !offline || !*offline || access(offline, F_OK) != 0;
 #else
 	wifi_status_t status;
-	if (!wifi_get_enabled()) return false;
+	if (!network_enabled()) return false;
 	wifi_get_status(&status);
 	return status.state == WIFI_STATE_CONNECTED && wifi_interface_address(NULL, 0);
 #endif

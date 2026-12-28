@@ -1,5 +1,6 @@
 #include "tidal_kept_rows.h"
 #include "tidal_link_match.h"
+#include "tidal_import.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -26,9 +27,7 @@
 #define FETCH_TIMEOUT_SECS 20
 #define FETCH_CHUNK 32768
 
-// A DASH segment is a few hundred kilobytes -- four seconds of audio -- and is
-// fetched into memory whole before being unwrapped. The ceiling is deliberately
-// generous: it only stops a runaway response from taking all the RAM there is.
+// Bound the memory used by a single DASH segment.
 #define SEGMENT_LIMIT (8 * 1024 * 1024)
 
 // How many segments are fetched before playback starts. Each is worth about
@@ -615,6 +614,7 @@ static bool read_tag(const char *path, const char *key, char *out, size_t size) 
 }
 
 const char *tidalcache_dir(void) { return cache_dir[0] ? cache_dir : NULL; }
+const char *tidalcache_music_dir(void) { return music_dir; }
 
 bool tidalcache_owns(const char *path) {
 	size_t n = strlen(cache_dir);
@@ -713,9 +713,7 @@ void tidalcache_write_sidecars(const tidal_track_t *track, const char *mime, con
 	if (!tidalcache_find(track_id, path, sizeof(path))) {
 		tidalcache_path(track_id, mime, path, sizeof(path));
 	}
-	if (!path[0]) {
-		return;
-	}
+	if (!path[0] || (!tidalcache_owns(path) && !owns_saved(path))) return;
 
 	char had[16] = "";
 	bool same_size = read_tag(path, "cover_px", had, sizeof(had)) && atoi(had) == tidal_cover_px();
@@ -769,14 +767,8 @@ void tidalcache_write_sidecars(const tidal_track_t *track, const char *mime, con
 // ---------------------------------------------------------------------------
 // downloading
 //
-// Two shapes, and they really are different.
-//
-//   FILE   one socket, opened and held open, read in chunks. Same as Qobuz.
-//   DASH   one request per segment, each complete, the content handed to
-//          mp4flac, which unwraps it into the file.
-//
-// What does not change is what the rest of the player sees: a growing file,
-// announced to growfile, openable by the decoder before it is finished.
+// Both a chunked FILE stream and individually unwrapped DASH segments
+// expose a growing file that playback can open before the transfer ends.
 // ---------------------------------------------------------------------------
 
 typedef struct {
@@ -798,6 +790,7 @@ typedef struct {
 	mp4flac_t unwrap;
 	int next_segment; // the next one to request, in Tidal's numbering
 	bool *complete_transfer; // only set for a synchronous download
+	http_op_t *op; // owned by the keep worker, never shared with playback
 } download_t;
 
 static unsigned generation = 1;
@@ -847,14 +840,8 @@ void tidalcache_abandon_all(void) {
 	generation++;
 	pthread_mutex_unlock(&gen_lock);
 
-	// The tug on the socket, as in qobuzcache: bumping the generation alone is
-	// not enough, because the downloader only notices at the next chunk and a
-	// stalled socket can keep it waiting twenty seconds.
-	//
-	// FILE only. DASH has no socket to tug -- each segment is its own request
-	// -- and needs none: a segment is four seconds of audio, a few hundred
-	// kilobytes, so the check between segments comes round fast enough not to
-	// be noticed.
+	// Wake a stalled FILE stream. DASH checks this playback generation between
+	// segments; user cancellation of a keep uses its own HTTP slot for both.
 	pthread_mutex_lock(&active_lock);
 	if (active_stream) {
 		http_stream_wake(active_stream);
@@ -915,6 +902,11 @@ static bool download_end(download_t *d, bool ok) {
 		*d->complete_transfer = ok && (d->stream.kind == TIDAL_STREAM_DASH || d->total > 0);
 	}
 	growfile_finish(d->path, ok);
+	if (d->complete_transfer && http_op_cancelled(d->op)) {
+		// Only the isolated .download file belongs to this attempt.
+		remove(d->path);
+		remove(d->marker);
+	}
 
 	if (ok) {
 		printf("tidalcache: %ld complete (%ld KB)\n", d->track_id, d->done / 1024);
@@ -924,10 +916,7 @@ static bool download_end(download_t *d, bool ok) {
 		printf("tidalcache: %ld not completed\n", d->track_id);
 	}
 
-	// The turn is released last, not as soon as the stream is closed: while
-	// the marker is still there the track counts as incomplete, and whoever
-	// was waiting for the turn would start downloading what has just finished
-	// downloading.
+	// Settle the marker before the next owner checks for a completed file.
 	streamturn_release();
 
 	free(d);
@@ -945,7 +934,7 @@ static bool pump_file(download_t *d, long until, bool *finished) {
 			return false; // something else is playing now
 		}
 
-		int n = http_stream_read(&d->http, buf, (int)sizeof(buf));
+		int n = http_stream_read_op(&d->http, buf, (int)sizeof(buf), d->op);
 		if (n < 0) {
 			return false;
 		}
@@ -1000,7 +989,7 @@ static bool pump_dash(download_t *d, int count, bool *finished) {
 
 		char *body = NULL;
 		size_t len = 0;
-		if (!http_get(url, &body, &len, SEGMENT_LIMIT, FETCH_TIMEOUT_SECS) || !body) {
+		if (!http_request(url, &(http_req_t){.op = d->op}, &body, &len, SEGMENT_LIMIT, FETCH_TIMEOUT_SECS, NULL) || !body) {
 			fprintf(stderr, "tidalcache: segment %d did not arrive\n", d->next_segment);
 			free(body);
 			return false;
@@ -1077,12 +1066,10 @@ static bool open_output(download_t *d) {
 // False means `d` is still alive: either it went well and the rest downloads
 // on a thread, or it failed before opening anything and must be freed by hand.
 static bool start_dash(download_t *d, bool *consumed, char *out, size_t size) {
-	// The init segment. Not audio: it carries the STREAMINFO, without which
-	// the file is not a FLAC. If it does not arrive there is nothing to be
-	// done, and saying so now beats discovering it at the first frame.
+	// The init segment supplies the FLAC STREAMINFO.
 	char *init = NULL;
 	size_t init_len = 0;
-	if (!http_get(d->stream.init_url, &init, &init_len, SEGMENT_LIMIT, FETCH_TIMEOUT_SECS) || !init) {
+	if (!http_request(d->stream.init_url, &(http_req_t){.op = d->op}, &init, &init_len, SEGMENT_LIMIT, FETCH_TIMEOUT_SECS, NULL) || !init) {
 		const char *why = http_last_error();
 		set_error(why && why[0] ? why : tr("tidal_cannot_reach_tidal"));
 		free(init);
@@ -1155,7 +1142,7 @@ static bool start_dash(download_t *d, bool *consumed, char *out, size_t size) {
 }
 
 static bool start_file(download_t *d, bool *consumed, int duration_secs, char *out, size_t size) {
-	if (!http_stream_open(&d->http, d->stream.url, FETCH_TIMEOUT_SECS)) {
+	if (!http_stream_open_ex_op(&d->http, d->stream.url, NULL, FETCH_TIMEOUT_SECS, d->op, NULL)) {
 		const char *why = http_last_error();
 		fprintf(stderr, "tidalcache: %ld does not open%s%s\n", d->track_id, why && why[0] ? ": " : "",
 				why && why[0] ? why : "");
@@ -1176,11 +1163,7 @@ static bool start_file(download_t *d, bool *consumed, int duration_secs, char *o
 
 	growfile_announce(d->path, d->total);
 
-	// The prebuffer, identical to Qobuz's: a first chunk is downloaded against
-	// the clock, which gives the network's speed, and from that how much must
-	// be in hand for playback not to catch up with the download. The reasoning
-	// in full is in qobuzcache.c and qobuzcache.h: same formula, same numbers,
-	// and a change has to be made in both places.
+	// Time the first chunk to size the prebuffer. Keep the formula in sync with Qobuz.
 	long want = STREAM_PREBUFFER;
 	if (d->total > 0 && d->total < want) {
 		want = d->total;
@@ -1257,7 +1240,7 @@ static bool start_file(download_t *d, bool *consumed, int duration_secs, char *o
 }
 
 static bool start_download(long track_id, const tidal_stream_t *stream, int duration_secs, char *out, size_t size,
-						   bool *complete_transfer) {
+						   bool *complete_transfer, http_op_t *op) {
 	if (!out || size == 0) {
 		return false;
 	}
@@ -1315,14 +1298,19 @@ static bool start_download(long track_id, const tidal_stream_t *stream, int dura
 	}
 	d->track_id = track_id;
 	d->complete_transfer = complete_transfer;
+	d->op = op;
 	d->stream = *stream;
 	snprintf(d->path, sizeof(d->path), "%s", path);
 	marker_path(d->path, d->marker, sizeof(d->marker));
 
 	// Share the network turn with Qobuz. Only user actions abandon an active transfer.
 	streamturn_acquire();
-
-	// Take the generation after waiting so a cancellation during the wait does not cancel the new transfer.
+	if (http_op_cancelled(op)) {
+		streamturn_release();
+		free(d);
+		return false;
+	}
+	// Only playback abandonment resets when the wait ends. A queue stop still applies.
 	d->generation = current_generation();
 
 	pthread_mutex_lock(&active_lock);
@@ -1382,11 +1370,11 @@ static bool start_download(long track_id, const tidal_stream_t *stream, int dura
 }
 
 bool tidalcache_start(long track_id, const tidal_stream_t *stream, int duration_secs, char *out, size_t size) {
-	return start_download(track_id, stream, duration_secs, out, size, NULL);
+	return start_download(track_id, stream, duration_secs, out, size, NULL, NULL);
 }
 
-bool tidalcache_download(long track_id, const tidal_stream_t *stream, char *out, size_t size, bool *complete_transfer) {
-	return complete_transfer && start_download(track_id, stream, 0, out, size, complete_transfer);
+bool tidalcache_download(long track_id, const tidal_stream_t *stream, char *out, size_t size, bool *complete_transfer, http_op_t *op) {
+	return complete_transfer && start_download(track_id, stream, 0, out, size, complete_transfer, op);
 }
 
 // Kept downloads
@@ -1414,30 +1402,23 @@ static bool is_kept_id(long track_id) {
 	return stat(marker, &st) == 0;
 }
 
-// Markers record a path relative to Music/Tidal. Older markers were empty.
+// ! links are relative to Music/Tidal. !/ links are relative to Music, never the filesystem root.
 static bool saved_path(long track_id, char *out, size_t size, bool *imported) {
 	if (imported) *imported = false;
-	if (!is_kept_id(track_id)) {
-		return false;
-	}
+	if (!is_kept_id(track_id)) return false;
 	char marker[512], relative[512], path[512];
 	keep_marker(track_id, marker, sizeof(marker));
 	FILE *f = fopen(marker, "r");
-	if (!f) {
-		return false;
-	}
+	if (!f) return false;
 	bool recorded = fgets(relative, sizeof(relative), f) != NULL;
 	fclose(f);
-	if (!recorded) {
-		return find_in(music_dir, track_id, out, size);
-	}
+	if (!recorded) return find_in(music_dir, track_id, out, size);
 	char *newline = strchr(relative, '\n');
-	if (!newline) {
-		return false;
-	}
+	if (!newline) return false;
 	*newline = '\0';
 	bool linked = relative[0] == '!';
-	const char *rel = relative + linked;
+	bool library = linked && relative[1] == '/';
+	const char *rel = relative + linked + library;
 	for (const char *p = rel; p; ) {
 		size_t len = strcspn(p, "/");
 		if (!len || (len == 1 && p[0] == '.') || (len == 2 && p[0] == '.' && p[1] == '.')) {
@@ -1445,7 +1426,9 @@ static bool saved_path(long track_id, char *out, size_t size, bool *imported) {
 		}
 		p = p[len] ? p + len + 1 : NULL;
 	}
-	bool ok = snprintf(path, sizeof(path), "%s/%s", music_dir, rel) < (int)sizeof(path) &&
+	int root = (int)strlen(music_dir) - (library ? (int)strlen("/Tidal") : 0);
+	bool ok = root > 0 && snprintf(path, sizeof(path), "%.*s/%s", root, music_dir, rel) < (int)sizeof(path) &&
+		(!library || (has_extension(path, ".flac") && tidal_import_safe_file(path))) &&
 		(linked || tidalcache_track_id(path) == track_id) && have_file(path, out, size);
 	if (ok && imported) *imported = linked;
 	return ok;
@@ -1720,22 +1703,25 @@ bool tidalcache_promote_playlist_track(const tidal_track_t *track) {
 	return publish_kept(track, path, tidalcache_kept_quality(track->id), NULL, false);
 }
 
-static bool verify_audio(const char *path, int expected_seconds, bool complete_transfer) {
+static bool verify_audio(const char *path, int expected_seconds, bool probe, int quality, bool *same_second) {
 	decode_format_t format = decode_detect_format(path);
-	if (format == DECODE_FORMAT_UNKNOWN) {
-		return false;
-	}
-	decoder_t *dec = decoder_open(path, format);
-	if (!dec) {
-		return false;
-	}
-	int rate = decoder_sample_rate(dec);
-	int channels = decoder_channels(dec);
+	decoder_t *dec = format == DECODE_FORMAT_UNKNOWN ? NULL : decoder_open(path, format);
+	if (!dec) return false;
+	int rate = decoder_sample_rate(dec), bits = decoder_source_bits(dec), channels = decoder_channels(dec);
 	uint64_t frames = 0, reported = decoder_total_pcm_frames(dec);
+	bool lossless_import = quality == TIDALCACHE_QUALITY_PROTECTED;
+	// Downloads must be exactly CD. A verified existing FLAC can be better.
+	if ((quality == TIDAL_QUALITY_LOSSLESS && (format != DECODE_FORMAT_FLAC || rate != 44100 || bits != 16)) ||
+		(lossless_import && (format != DECODE_FORMAT_FLAC || rate < 44100 || bits < 16 || !reported ||
+		(expected_seconds > 0 && reported > (uint64_t)rate * ((uint64_t)expected_seconds + 2))))) {
+		decoder_close(dec);
+		return false;
+	}
+	if (same_second) *same_second = rate > 0 && expected_seconds > 0 && (reported + rate / 2) / rate == (uint64_t)expected_seconds;
 	short pcm[2048];
 	uint64_t minimum = rate > 0 && expected_seconds > 2 ? (uint64_t)rate * (uint64_t)(expected_seconds - 2) : 1;
-	// Probe complete, indexed transfers. Fully decode imports and unknown lengths.
-	if (complete_transfer && (format == DECODE_FORMAT_FLAC || format == DECODE_FORMAT_AAC_MP4) &&
+	// Probe both ends of known-length files. Fully decode legacy filename matches.
+	if (probe && (format == DECODE_FORMAT_FLAC || format == DECODE_FORMAT_AAC_MP4) &&
 		rate > 0 && reported > (uint64_t)rate && channels > 0 && channels <= 8) {
 		uint64_t chunk = sizeof(pcm) / sizeof(pcm[0]) / channels;
 		uint64_t padding = format == DECODE_FORMAT_FLAC ? 0 : (uint64_t)rate / 20;
@@ -1758,56 +1744,29 @@ static bool verify_audio(const char *path, int expected_seconds, bool complete_t
 	}
 	decoder_close(dec);
 	// Allow for rounded API durations and codec padding.
-	if (!frames || rate <= 0) {
-		return false;
-	}
+	if (!frames || rate <= 0) return false;
 	uint64_t padding = format == DECODE_FORMAT_FLAC ? 0 : (uint64_t)rate / 20;
 	return (!reported || frames + padding >= reported) &&
 		(expected_seconds <= 2 || frames >= (uint64_t)rate * (uint64_t)(expected_seconds - 2));
 }
 
-bool tidalcache_reuse(const tidal_track_t *track) {
-	if (!track || track->id <= 0 || !track->album[0] || !track->title[0] || !track->artist[0] ||
-		track->track_number <= 0 || !tidalcache_ready()) return false;
-	char folder[512], stem[200], path[512];
-	if (find_saved(track->id, NULL, 0) || !album_folder(track, folder, sizeof(folder), true)) return false;
-	size_t title_at = track_stem(track, stem, sizeof(stem));
-	bool exact_edition = folder_has_exact_edition(folder, track->album_id);
-	DIR *d = opendir(folder);
-	if (!d) return false;
-	int score = 0;
-	char match[512] = "";
-	bool tie = false;
-	struct dirent *entry;
-	while ((entry = readdir(d))) {
-		const char *ext = strrchr(entry->d_name, '.');
-		if (!ext || (strcasecmp(ext, ".flac") && strcasecmp(ext, ".m4a") && strcasecmp(ext, ".mp3"))) continue;
-		if (snprintf(path, sizeof(path), "%s/%s", folder, entry->d_name) >= 500) continue;
-		struct stat st;
-		if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || !have_file(path, NULL, 0)) continue;
-		long existing_id = tidalcache_track_id(path);
-		char edition[TIDAL_ID_MAX];
-		if ((existing_id && existing_id != track->id) ||
-			(track->album_id[0] && read_tag(path, "album_id", edition, sizeof(edition)) && strcmp(track->album_id, edition))) continue;
-		size_t len = (size_t)(ext - entry->d_name);
-		int rank = track_match_rank(track, stem, title_at, entry->d_name, len, existing_id, exact_edition);
-		if (!rank || rank < score) continue;
-		if (rank == score) { tie = true; continue; }
-		score = rank;
-		tie = false;
-		snprintf(match, sizeof(match), "%s", path);
-	}
-	closedir(d);
-	if (!score || tie || !verify_audio(match, track->duration, false) || !ensure_dir()) return false;
+bool tidalcache_verify_import(const char *path, int duration, bool *same_second) {
+	return verify_audio(path, duration, true, TIDALCACHE_QUALITY_PROTECTED, same_second);
+}
+
+bool tidalcache_link_import(const tidal_track_t *track, const char *path) {
+	if (!track || track->id <= 0 || !tidal_import_safe_file(path) || find_saved(track->id, NULL, 0)) return false;
 	char metadata[512], relative[512];
 	saved_metadata(track->id, metadata, sizeof(metadata));
-	snprintf(relative, sizeof(relative), "!%s", match + strlen(music_dir) + 1);
-	return write_tags(metadata, track, 0) && store_kept_path(track->id, relative, track->album_id);
+	const char *rel = path + (owns_saved(path) ? strlen(music_dir) + 1 : strlen(music_dir) - strlen("/Tidal"));
+	int n = snprintf(relative, sizeof(relative), "!%s", rel);
+	return n > 1 && n < (int)sizeof(relative) && ensure_dir() && write_tags(metadata, track, 0) &&
+		store_kept_path(track->id, relative, track->album_id);
 }
 
 // With no matches array, stop at the first audio file eligible for the folder badge.
 static bool link_candidates(const tidal_album_t *album, const tidal_track_t *tracks, int count,
-	link_candidate_t *matches, const char *folder, const char *disc_name, int disc, bool exact_edition) {
+	link_candidate_t *matches, const char *folder, const char *disc_name, int disc, bool exact_edition, bool by_name) {
 	char dir_path[512];
 	if (snprintf(dir_path, sizeof(dir_path), "%s%s%s", folder, disc ? "/" : "", disc_name) >= (int)sizeof(dir_path)) return false;
 	DIR *dir = opendir(dir_path);
@@ -1816,10 +1775,10 @@ static bool link_candidates(const tidal_album_t *album, const tidal_track_t *tra
 	while ((entry = readdir(dir))) {
 		char path[512], edition[TIDAL_ID_MAX];
 		struct stat st;
-		if (snprintf(path, sizeof(path), "%s/%s", dir_path, entry->d_name) >= 500) continue;
-		int child_disc = disc ? 0 : linked_disc_folder(entry->d_name);
+		if (entry->d_name[0] == '.' || snprintf(path, sizeof(path), "%s/%s", dir_path, entry->d_name) >= 500) continue;
+		int child_disc = disc || by_name ? 0 : linked_disc_folder(entry->d_name);
 		if (child_disc && lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
-			if (link_candidates(album, tracks, count, matches, folder, entry->d_name, child_disc, exact_edition)) { closedir(dir); return true; }
+			if (link_candidates(album, tracks, count, matches, folder, entry->d_name, child_disc, exact_edition, false)) { closedir(dir); return true; }
 			continue;
 		}
 		const char *ext = strrchr(entry->d_name, '.');
@@ -1830,19 +1789,22 @@ static bool link_candidates(const tidal_album_t *album, const tidal_track_t *tra
 		long id = tidalcache_track_id(path);
 		size_t len = (size_t)(ext - entry->d_name);
 		song_metadata_t tags = {0};
-		if (exact_edition && !id) metadata_read(path, &tags);
+		if (!by_name && (exact_edition || !strcasecmp(ext, ".flac"))) metadata_read(path, &tags);
+		if (tags.tidal_track_id < 0 || (id && tags.tidal_track_id && tags.tidal_track_id != id)) continue;
+		if (!id) id = tags.tidal_track_id;
 		if (disc && tags.disc_number > 0 && tags.disc_number != disc) continue;
 		for (int i = 0; i < count; i++) {
 			const tidal_track_t *track = &tracks[i];
 			link_candidate_t *m = &matches[i];
 			if (!m->stem[0] || (disc && disc != (track->disc_number > 0 ? track->disc_number : 1))) continue;
+			if (tags.tidal_track_id && !tidal_import_matches(&tags, track)) continue;
 			int rank = track_match_rank(track, m->stem, m->title_at, entry->d_name, len, id, exact_edition);
 			if (disc > 1 && !id && rank < 4) {
 				const char *stem = strchr(m->stem, '-') + 1; // omit the disc prefix in CD folders
 				int short_rank = track_match_rank(track, stem, m->title_at - (size_t)(stem - m->stem), entry->d_name, len, id, exact_edition);
 				if (short_rank > rank) rank = short_rank;
 			}
-			if (rank < 3 && !id && exact_edition && linked_tags_match(&tags, album, track, disc)) rank = 3;
+			if (!by_name && rank < 3 && !id && exact_edition && linked_tags_match(&tags, album, track, disc)) rank = 3;
 			if (!rank || rank < m->rank) continue;
 			if (rank == m->rank) { m->tied = true; continue; }
 			m->rank = rank;
@@ -1854,9 +1816,33 @@ static bool link_candidates(const tidal_album_t *album, const tidal_track_t *tra
 	return false;
 }
 
+// The worker's filename fallback must not opt in to Auto-link's looser tag matches.
+bool tidalcache_find_reusable(const tidal_track_t *track, int quality, char path[512]) {
+	if (!track || track->id <= 0 || !track->album[0] || !track->title[0] || !track->artist[0] ||
+		track->track_number <= 0 || !tidalcache_ready()) return false;
+	char folder[512];
+	if (find_saved(track->id, NULL, 0) || !album_folder(track, folder, sizeof(folder), true)) return false;
+	tidal_album_t album = {0};
+	snprintf(album.id_text, sizeof(album.id_text), "%s", track->album_id);
+	snprintf(album.title, sizeof(album.title), "%s", track->album);
+	link_candidate_t m = {0};
+	m.title_at = track_stem(track, m.stem, sizeof(m.stem));
+	link_candidates(&album, track, 1, &m, folder, "", 0, folder_has_exact_edition(folder, track->album_id), true);
+	if (!m.rank || m.tied || snprintf(path, 512, "%s/%s", folder, m.name) >= 500 || !tidal_import_safe_file(path)) return false;
+	file_identity_t file;
+	file_identity_read(path, &file);
+	song_metadata_t tags;
+	metadata_read(path, &tags);
+	if (!tidal_import_consistent(&tags, track) ||
+		(tags.track_number && tags.track_number != track->track_number) ||
+		(tags.disc_number && tags.disc_number != (track->disc_number ? track->disc_number : 1))) return false;
+	int check = quality >= TIDAL_QUALITY_LOSSLESS ? TIDALCACHE_QUALITY_PROTECTED : TIDALCACHE_QUALITY_UNKNOWN;
+	return file.exists && verify_audio(path, track->duration, false, check, NULL) && !file_identity_changed(path, &file);
+}
+
 bool tidalcache_has_album_folder(const tidal_album_t *album) {
 	char path[512];
-	return find_album_folder(album, path, sizeof(path)) && link_candidates(album, NULL, 0, NULL, path, "", 0, false);
+	return find_album_folder(album, path, sizeof(path)) && link_candidates(album, NULL, 0, NULL, path, "", 0, false, false);
 }
 
 int tidalcache_link_album_tracks(const tidal_album_t *album, const tidal_track_t *tracks, int count) {
@@ -1869,18 +1855,16 @@ int tidalcache_link_album_tracks(const tidal_album_t *album, const tidal_track_t
 			!strcmp(tracks[i].album_id, album->id_text) && !find_saved(tracks[i].id, NULL, 0))
 			matches[i].title_at = track_stem(&tracks[i], matches[i].stem, sizeof(matches[i].stem));
 	}
-	link_candidates(album, tracks, count, matches, folder, "", 0, folder_has_exact_edition(folder, album->id_text));
+	link_candidates(album, tracks, count, matches, folder, "", 0, folder_has_exact_edition(folder, album->id_text), false);
 	int linked = 0;
 	for (int i = 0; i < count; i++) {
 		const link_candidate_t *m = &matches[i];
 		if (!m->rank || m->tied || find_saved(tracks[i].id, NULL, 0)) continue;
 		bool shared = false;
 		for (int j = 0; j < count; j++) if (i != j && !strcmp(m->name, matches[j].name)) shared = true;
-		if (shared || !ensure_dir()) continue;
-		char metadata[512], relative[512];
-		saved_metadata(tracks[i].id, metadata, sizeof(metadata));
-		int len = snprintf(relative, sizeof(relative), "!%s/%s", folder + strlen(music_dir) + 1, m->name);
-		if (len > 0 && len < (int)sizeof(relative) && write_tags(metadata, &tracks[i], 0) && store_kept_path(tracks[i].id, relative, tracks[i].album_id)) linked++;
+		char path[512];
+		int len = snprintf(path, sizeof(path), "%s/%s", folder, m->name);
+		if (!shared && len > 0 && len < 500 && tidalcache_link_import(&tracks[i], path)) linked++;
 	}
 	free(matches);
 	return linked;
@@ -1889,7 +1873,7 @@ int tidalcache_link_album_tracks(const tidal_album_t *album, const tidal_track_t
 static void download_extras(const tidal_track_t *track, bool refresh_cover) {
 	char path[512];
 	bool imported;
-	if (!saved_path(track->id, path, sizeof(path), &imported)) return;
+	if (!saved_path(track->id, path, sizeof(path), &imported) || !owns_saved(path)) return;
 	char sidecar[544], per_track[544];
 	const char *slash = strrchr(path, '/');
 	const char *dot = strrchr(path, '.');
@@ -1957,16 +1941,10 @@ void tidalcache_refresh_extras(const tidal_track_t *track) { download_extras(tra
 
 bool tidalcache_keep_quality(const tidal_track_t *track, const char *path, bool complete_transfer,
 		int quality, const char *replace_path, bool playlist_only) {
-	if (!track || track->id <= 0) {
-		return false;
-	}
-	if (!replace_path && find_saved(track->id, NULL, 0)) {
-		return true;
-	}
-	if (!tidalcache_owns(path) || tidalcache_track_id(path) != track->id || !have_file(path, NULL, 0)) {
-		return false;
-	}
-	if (!verify_audio(path, track->duration, complete_transfer)) {
+	if (!track || track->id <= 0) return false;
+	if (!replace_path && find_saved(track->id, NULL, 0)) return true;
+	if (!tidalcache_owns(path) || tidalcache_track_id(path) != track->id || !have_file(path, NULL, 0)) return false;
+	if (!verify_audio(path, track->duration, complete_transfer, quality, NULL)) {
 		fprintf(stderr, "tidalcache: %ld failed audio verification\n", track->id);
 		// Do not retry by reusing the same bad bytes from the transient cache.
 		char marker[544];
@@ -2094,7 +2072,7 @@ static bool tidalcache_unkeep(long track_id) {
 static bool remove_saved(long track_id, bool delete_linked, long expected_album) {
 	char path[512];
 	bool imported;
-	if (!saved_path(track_id, path, sizeof(path), &imported) || (imported && !delete_linked)) return !expected_album;
+	if (!saved_path(track_id, path, sizeof(path), &imported) || (imported && (!delete_linked || !owns_saved(path)))) return !expected_album;
 	if (expected_album) {
 		char album[TIDAL_ID_MAX] = "", expected[TIDAL_ID_MAX];
 		READ_TAG_FIELDS(path, TAG_FIELD("album_id", album));
@@ -2239,9 +2217,8 @@ bool tidalcache_remove_album(const char *album, const char *artist, const char *
 	int count = tidal_scan_rows(&all, NULL);
 	bool ok = count >= 0;
 	for (int i = 0; playing && *playing && i < count; i++) {
-		char path[512];
 		if (matches_group(&all[i], album, artist) && (tidalcache_track_id(playing) == all[i].id ||
-			(tidalcache_find(all[i].id, path, sizeof(path)) && !strcmp(path, playing)))) {
+			!strcasecmp(all[i].path, playing))) {
 			free(all);
 			return false;
 		}

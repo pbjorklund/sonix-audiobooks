@@ -67,9 +67,17 @@ The target build includes an ABI check that rejects glibc symbols newer than the
 | Change | Checks |
 | --- | --- |
 | TIDAL | `tools/tidalkeep-test.sh` (includes saved albums and all R1 language files) |
-| Audiobookshelf podcasts | `tools/audiobookshelf-episode-test.sh`, `tools/audiobookshelf-browse-test.sh`, `SONIX_PODCAST_SMOKE_SYNC=1 tools/audiobookshelf-podcast-smoke.sh`; repeat the smoke with `SONIX_PODCAST_SMOKE_FORMAT=m4a` for AAC |
+| Download queue | `tools/tidal-downloads-ui-smoke.sh transfers`, `tools/tidal-downloads-ui-smoke.sh queue-all`, `tools/tidal-downloads-ui-smoke.sh native`, `bash tools/audiobookshelf-queue-test.sh`, `tools/audiobookshelf-queueui-smoke.sh` |
+| Audiobookshelf podcasts | `tools/audiobookshelf-episode-test.sh`, `tools/audiobookshelf-browse-test.sh`, `bash tools/audiobookshelf-bulk-test.sh`, `SONIX_PODCAST_SMOKE_LATEST=1 tools/audiobookshelf-podcast-smoke.sh`, `SONIX_PODCAST_SMOKE_SYNC=1 tools/audiobookshelf-podcast-smoke.sh`; repeat the sync check with `SONIX_PODCAST_SMOKE_FORMAT=m4a` for AAC |
 | Covers and details | `tools/audiobookshelf-detail-test.sh` and the Audiobookshelf host smoke above |
 | OTA tooling | `python3 tools/pack-r1-test.py` and a package/readback run on the known base |
+
+For TIDAL import changes, also run `tools/tidal-downloads-ui-smoke.sh local`
+and `tools/tidal-downloads-ui-smoke.sh quality`. The `transfers` check uses
+synthetic FLAC files and a local server. It scans the files in Music, then
+checks that a paused batch links renamed CD and 24-bit files, reports them
+separately and makes no media requests for them. A file with a conflicting
+track ID must stay unlinked even when its filename matches.
 
 See the [host CI workflow](../.github/workflows/host-build.yml) for dependencies and the broader regression matrix. The simulator uses disposable media and servers; passing it does not prove R1 playback or reboot resume.
 

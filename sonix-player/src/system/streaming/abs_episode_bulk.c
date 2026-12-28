@@ -58,8 +58,10 @@ bool abs_episode_queue_unfinished(const abs_auth_snapshot_t *auth, const char *o
 	bool ok = false, more;
 	for (int page = 0; !http_op_cancelled(op) && card == abs_download_card_generation(); page++) {
 		int count = audiobookshelf_latest_episodes(auth, library, page, rows, ABS_PAGE_LIMIT, &more, op);
+		int take = abs_latest_page_size(page, ABS_PAGE_LIMIT);
+		if (count > take) count = take;
 		if (count < 0 || !queue_rows(auth, owner, library, rows, count, true, op, card, queued)) break;
-		if (!more) { ok = true; break; }
+		if (!more || !abs_latest_page_size(page + 1, ABS_PAGE_LIMIT)) { ok = true; break; }
 	}
 	free(rows);
 	return ok;

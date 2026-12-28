@@ -16,23 +16,17 @@
 #define ABS_NAME_MAX 256
 #define ABS_URL_MAX 1024
 #define ABS_PAGE_LIMIT 40
+#define ABS_LATEST_EPISODE_LIMIT 50
 #define ABS_TRACK_MAX 256
 
-// §10.1 separate limits. A book list always takes a server page of 40 items;
-// these are independent because the GUI's row pool (ABS_PAGE_LIMIT) could
-// later differ from the server contract. Search asks the server for 101
-// matches but keeps 100: the 101st usable match is `has_more` evidence, never
-// a displayed row.
+// Book requests are independent of the GUI row pool. Search uses the extra
+// match only to determine whether there are more results (§10.1).
 #define ABS_BROWSE_PAGE_LIMIT 40
 #define ABS_SEARCH_REQUEST_LIMIT 101
 #define ABS_SEARCH_DISPLAY_LIMIT 100
 
-// §10.2 group bounds. The GUI shows one filterdata group as client-side pages
-// of ABS_GROUP_UI_PAGE_LIMIT rows; the projection behind it is hard-bounded
-// BEFORE allocation at ABS_FILTER_GROUP_LIMIT entries and
-// ABS_FILTER_GROUP_BYTES_MAX bytes, so a multi-megabyte filterdata can never
-// expand into an unbounded array -- past either bound the first bounded,
-// pageable set is retained and the caller is told (TRUNCATED).
+// §10.2: page groups locally. Bound both projection size and entry count
+// before allocation and report truncation when either limit is reached.
 #define ABS_GROUP_UI_PAGE_LIMIT 40
 #define ABS_FILTER_GROUP_LIMIT 512
 #define ABS_FILTER_GROUP_BYTES_MAX (192 * 1024)
@@ -135,6 +129,13 @@ typedef struct {
 	bool downloaded, finished, in_progress;
 	uint64_t disk_bytes;
 } abs_episode_row_t;
+// Limit Latest by source position, before dropping invalid, saved or queued rows.
+static inline int abs_latest_page_size(int page, int cap) {
+	if (page < 0 || cap < 1 || page > (ABS_LATEST_EPISODE_LIMIT - 1) / cap) return 0;
+	int left = ABS_LATEST_EPISODE_LIMIT - page * cap;
+	return left < cap ? left : cap;
+}
+
 // Returns whether a verified server progress snapshot was applied. Local badges may still be set on false.
 bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *owner,
 	abs_episode_row_t *rows, int count, http_op_t *op, const abs_progress_page_t *progress, unsigned generation);
@@ -305,12 +306,8 @@ int audiobookshelf_browse(const abs_browse_query_t *query, audiobookshelf_item_t
 int audiobookshelf_search_ex(const char *library_id, const char *query,
 							 audiobookshelf_item_t *out, int max, bool *has_more);
 
-// Legacy search entry point: identical wire behavior to 0.6.0 M1 (request
-// limit = min(max, ABS_PAGE_LIMIT), no has_more). Superseded by
-// audiobookshelf_search_ex() -- the GUI now uses the §10.1 entry points -- and
-// kept as the M1 wire pin for the browse tests. Library-scoped (§10.1),
-// whatever the old "server-wide" wording said; at most max matches (no server
-// search pagination).
+// Legacy library search: min(max, ABS_PAGE_LIMIT) results, no pagination
+// or has_more. The GUI uses audiobookshelf_search_ex() instead.
 int audiobookshelf_search(const char *library_id, const char *query, audiobookshelf_item_t *out, int max);
 // Caller owns the allocated, alphabetically sorted filter list.
 int audiobookshelf_groups(const char *library_id, bool series, audiobookshelf_library_t **out);

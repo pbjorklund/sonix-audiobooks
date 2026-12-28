@@ -86,6 +86,7 @@ static const char *const state_keys[ABS_DL_STATE_COUNT] = {
 // popover_show() copies the items but must keep pointing at live cells.
 typedef struct {
 	long long job_id;
+	unsigned card;
 	int action;
 } queue_action_cell_t;
 #define QUEUE_ACTION_CELLS QUEUE_ROW_ACTIONS_MAX
@@ -139,10 +140,13 @@ static void queue_row_click(void *user, int index, lv_obj_t *row) {
 	(void)user;
 	if (!snap || !row || index < 0 || index >= snap->job_count) return;
 	const abs_download_job_t *job = &snap->jobs[index];
+	audiobookshelfqueue_actions(row, job->id, job->state, abs_download_card_generation());
+}
 
+void audiobookshelfqueue_actions(lv_obj_t *row, long long id, abs_download_state_t state, unsigned card) {
 	int actions[QUEUE_ROW_ACTIONS_MAX];
 	int offers = 0;
-	switch (job->state) {
+	switch (state) {
 	case ABS_DL_QUEUED:
 		actions[offers++] = QUEUE_ACT_NEXT;
 		/* fall through */
@@ -155,6 +159,7 @@ static void queue_row_click(void *user, int index, lv_obj_t *row) {
 	case ABS_DL_PAUSED:
 		actions[offers++] = QUEUE_ACT_RESUME;
 		actions[offers++] = QUEUE_ACT_REMOVE;
+		actions[offers++] = QUEUE_ACT_CANCEL;
 		break;
 	case ABS_DL_DONE:
 		actions[offers++] = QUEUE_ACT_REMOVE;
@@ -170,7 +175,7 @@ static void queue_row_click(void *user, int index, lv_obj_t *row) {
 
 	popover_item_t items[QUEUE_ROW_ACTIONS_MAX];
 	for (int i = 0; i < offers; i++) {
-		action_cells[i] = (queue_action_cell_t){.job_id = job->id, .action = actions[i]};
+		action_cells[i] = (queue_action_cell_t){.job_id = id, .card = card, .action = actions[i]};
 		items[i] = (popover_item_t){.label = tr(action_keys[actions[i]]),
 									.action = queue_action_cb,
 									.user = &action_cells[i],
@@ -181,7 +186,7 @@ static void queue_row_click(void *user, int index, lv_obj_t *row) {
 
 static void queue_action_cb(void *user) {
 	queue_action_cell_t *cell = user;
-	if (!cell) return;
+	if (!cell || cell->card != abs_download_card_generation()) return;
 	char error[ABS_DL_ERROR_MAX];
 	bool ok;
 	switch (cell->action) {
@@ -233,7 +238,12 @@ static void clear_finished_cb(lv_event_t *e) {
 static int queue_download_percent(void *user, int index) {
 	(void)user;
 	if (!snap || index < 0 || index >= snap->job_count) return DOWNLOAD_PROGRESS_HIDDEN;
-	const abs_download_job_t *job = &snap->jobs[index];
+	return audiobookshelfqueue_percent(&snap->jobs[index]);
+}
+
+const char *audiobookshelfqueue_state(abs_download_state_t state) { return tr(state_keys[state]); }
+
+int audiobookshelfqueue_percent(const abs_download_job_t *job) {
 	if (job->state == ABS_DL_FINALIZING) return 99;
 	if (job->state == ABS_DL_FETCHING) return DOWNLOAD_PROGRESS_UNKNOWN;
 	if (job->state != ABS_DL_DOWNLOADING) return DOWNLOAD_PROGRESS_HIDDEN;
@@ -259,7 +269,7 @@ static void queue_row_bind(void *user, int index, char *title, size_t title_size
 
 	snprintf(title, title_size, "%s",
 			 job->title[0] ? job->title : tr("audiobookshelf_queue_untitled"));
-	const char *state = tr(state_keys[job->state]);
+	const char *state = audiobookshelfqueue_state(job->state);
 
 	if (job->state == ABS_DL_DONE && job->committed_bytes > 0) {
 		char size[24];

@@ -78,7 +78,7 @@ bool tidalcache_start(long track_id, const tidal_stream_t *stream, int duration_
 
 // Fetches a fresh file into an isolated staging path and waits for completion.
 // complete_transfer means the byte count or segment count was known and matched.
-bool tidalcache_download(long track_id, const tidal_stream_t *stream, char *out, size_t size, bool *complete_transfer);
+bool tidalcache_download(long track_id, const tidal_stream_t *stream, char *out, size_t size, bool *complete_transfer, http_op_t *op);
 
 // The extension this stream's file will have, without the dot. Gives the name
 // before the download begins.
@@ -190,7 +190,12 @@ bool tidalcache_promote_playlist_track(const tidal_track_t *track);
 bool tidalcache_has_album_folder(const tidal_album_t *album);
 // Link identifiable existing files without opening audio or taking ownership.
 int tidalcache_link_album_tracks(const tidal_album_t *album, const tidal_track_t *tracks, int count);
-bool tidalcache_reuse(const tidal_track_t *track);
+const char *tidalcache_music_dir(void);
+// Workers verify candidates before committing a protected link. Neither lookup writes to the card.
+// A successful probe also reports whether the FLAC length rounds to the catalogue second.
+bool tidalcache_verify_import(const char *path, int duration, bool *same_second);
+bool tidalcache_find_reusable(const tidal_track_t *track, int quality, char path[512]);
+bool tidalcache_link_import(const tidal_track_t *track, const char *path);
 void tidalcache_download_extras(const tidal_track_t *track);
 // Refresh artwork for Sonix-owned downloads without replacing existing lyrics
 // or artwork next to imported audio.

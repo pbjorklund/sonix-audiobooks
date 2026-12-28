@@ -2,6 +2,7 @@
 #define AUDIOBOOKSHELFQUEUE_H
 
 #include "src/gui/shell/gui.h"
+#include "src/system/streaming/abs_download.h"
 
 #include "lvgl/lvgl.h"
 
@@ -32,5 +33,10 @@ lv_obj_t *audiobookshelfqueue_screen(void);
 // snapshot on load.
 void audiobookshelfqueue_open(void);
 void audiobookshelfqueue_open_podcasts(void);
+
+// Shared with the cross-app queue. No pointer into a snapshot survives a tap.
+void audiobookshelfqueue_actions(lv_obj_t *row, long long id, abs_download_state_t state, unsigned card);
+int audiobookshelfqueue_percent(const abs_download_job_t *job);
+const char *audiobookshelfqueue_state(abs_download_state_t state);
 
 #endif /* AUDIOBOOKSHELFQUEUE_H */

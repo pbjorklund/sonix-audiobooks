@@ -10,7 +10,6 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
-#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -1231,20 +1230,19 @@ static void *progress_worker(void *unused) {
 	// pass.
 	unsigned rotation = 0;
 	for (;;) {
-		// One sleeping worker, no directory walk or decoder work. Pending
-		// uploads are differences from the existing durable local checkpoints.
+		// Association can wake us before the interface has an address.
 		pthread_mutex_lock(&progress_lock);
-		if (!progress_wake && !progress_online()) {
+		if (!progress_wake && !network_enabled()) {
 			pthread_cond_wait(&progress_cond, &progress_lock);
 		} else if (!progress_wake) {
 			struct timespec wake;
-			clock_gettime(CLOCK_REALTIME, &wake);
-			wake.tv_sec += 15;
+			deadline_in_ms(&wake, progress_online() ? 15000 : 5000);
 			pthread_cond_timedwait(&progress_cond, &progress_lock, &wake);
 		}
 		progress_wake = false;
-		bool reconnect = progress_reconnect;
-		progress_reconnect = false;
+		bool online = progress_online();
+		bool reconnect = online && progress_reconnect;
+		progress_reconnect = !online;
 		// Drain every pending (server, book) immediate, not just the latest:
 		// each slot re-arms its own durable row, so one profile's checkpoint
 		// can never push another's out of the pass (§11.4 step 6). The server
@@ -1265,10 +1263,8 @@ static void *progress_worker(void *unused) {
 			if (forced[i].book[0]) audiobookdb_abs_retry(forced[i].book);
 		}
 		progress_refresh_status();
-		// Offline first: a device with no data connection takes no pass at all,
-		// whatever a profile might want (§11.4 step 5 keeps the wake/sleep
-		// semantics; this is only the gate, as before).
-		if (!progress_online() || !sync_credentials_available()) continue;
+		// Never contact a server while the interface is down.
+		if (!online || !sync_credentials_available()) continue;
 		// One pass, profiles strictly serial (§11.4): a fixed global budget of
 		// eight book operations, one profile at a time in rotating order, and
 		// no per-server thread or extra database.
@@ -1689,15 +1685,15 @@ static int episode_recent_order(const void *a, const void *b) {
 // view from the current user's completed episode identities instead.
 int audiobookshelf_recent_heard(const abs_auth_snapshot_t *auth, const abs_progress_page_t *snapshot, const char *owner,
 	const char *library, int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op) {
-	if (!auth || !owner || !owner[0] || !library || !out || !more || page < 0 ||
-		cap < 1 || cap > ABS_PAGE_LIMIT || page >= 4096 / cap) return -1;
+	if (!auth || !owner || !owner[0] || !library || !out || !more || page < 0 || cap < 1 || cap > ABS_PAGE_LIMIT) return -1;
 	*more = false;
+	int take = abs_latest_page_size(page, cap);
+	if (!take) return 0;
 	if (!snapshot || !snapshot->doc.toks) return -1;
 	json_doc_t doc = snapshot->doc;
 	char verified[ABS_ID_MAX];
 	int root = json_root(&doc), progress = json_get(&doc, root, "mediaProgress");
-	int kept = 0, keep = (page + 1) * cap;
-	int seen = 0;
+	int seen = 0, kept = 0, keep = page * cap + take;
 	struct { char id[ABS_ID_MAX]; bool belongs; } shows[ABS_PAGE_LIMIT];
 	abs_episode_row_t *rows = calloc((size_t)keep, sizeof(*rows));
 	abs_episode_t *episode = calloc(1, sizeof(*episode));
@@ -1741,7 +1737,7 @@ int audiobookshelf_recent_heard(const abs_auth_snapshot_t *auth, const abs_progr
 		int slot = kept;
 		if (kept < keep) kept++;
 		else {
-			*more = true;
+			*more = keep < ABS_LATEST_EPISODE_LIMIT;
 			if (episode_recent_order(&row, &rows[kept - 1]) >= 0) continue;
 			slot--;
 		}
@@ -1759,15 +1755,18 @@ int audiobookshelf_latest_episodes(const abs_auth_snapshot_t *auth, const char *
 	int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op) {
 	if (!abs_segment(library) || !out || !more || page < 0 || cap < 1 || cap > ABS_PAGE_LIMIT) return -1;
 	*more = false;
+	int take = abs_latest_page_size(page, cap);
+	if (!take) return 0;
 	char id[ABS_ID_MAX * 3], path[ABS_ID_MAX * 3 + 80];
 	http_url_encode(library, id, sizeof(id));
-	// Split a truncated logical page into equal server pages while preserving its offset.
-	for (int split = 1; split <= 4; split *= 2) {
-		if (cap % split || page > (INT_MAX - split + 1) / split) break;
+	int offset = page * cap, end = offset + take;
+	// Shorten the last request only if the server can address the same offset.
+	if (offset % take == 0) cap = take;
+	for (int split = 1; split <= 4 && cap % split == 0; split *= 2) {
 		int limit = cap / split, written = 0;
 		bool oversized = false;
-		for (int part = 0; part < split; part++) {
-			snprintf(path, sizeof(path), "/api/libraries/%s/recent-episodes?limit=%d&page=%d", id, limit, page * split + part);
+		for (int start = offset; start < end; start += limit) {
+			snprintf(path, sizeof(path), "/api/libraries/%s/recent-episodes?limit=%d&page=%d", id, limit, start / limit);
 			char *body = NULL;
 			json_doc_t doc;
 			if (!podcast_fetch_json(auth, path, &body, &doc, op)) {
@@ -1776,20 +1775,18 @@ int audiobookshelf_latest_episodes(const abs_auth_snapshot_t *auth, const char *
 				if (oversized) break;
 				return -1;
 			}
-			int array = json_get(&doc, json_root(&doc), "episodes");
-			int count = json_len(&doc, array);
+			int array = json_get(&doc, json_root(&doc), "episodes"), count = json_len(&doc, array);
 			if (array < 0 || doc.toks[array].type != JSON_ARRAY || count > limit) {
 				json_free(&doc); free(body);
 				set_error("Audiobookshelf returned an invalid episode list.");
 				return -1;
 			}
-			for (int i = 0; i < count; i++)
+			for (int i = 0; i < count && start + i < end; i++)
 				if (read_episode_row(&doc, json_at(&doc, array, i), &out[written])) written++;
-			json_free(&doc);
-			free(body);
+			json_free(&doc); free(body);
 			if (count < limit) return written;
 		}
-		if (!oversized) { *more = true; return written; }
+		if (!oversized) { *more = end < ABS_LATEST_EPISODE_LIMIT; return written; }
 	}
 	return -1;
 }

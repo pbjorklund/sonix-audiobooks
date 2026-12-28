@@ -1,44 +1,9 @@
-// Workstream 2 — Audiobookshelf download queue: storage foundation (§8).
-//
-// See abs_download.h for the public contract. Implementation notes:
-//
-// Durability. The SQLite database on the card is the only durable state; the
-// RAM mirror exists to serve snapshots and the worker without holding
-// read-modify-write sessions open. Every state transition, file commit and
-// removal runs inside one transaction. The mirror grows with the on-card queue.
-//
-// One worker, one active job. `abs_download_pump()` performs exactly one step:
-// pausing acknowledgement, auth resolution, identity fetch, one file transfer,
-// or finalize+acknowledge. The injected media ops run WITHOUT the queue mutex
-// held -- they are slow network work, and pause/cancel must be able to run
-// from the GUI thread while they are in flight. Cancellation reaches them
-// two ways (§8.1 command semantics): through the `cancel` flag in the op
-// context, which the ops poll between units, and through the op context's
-// `http_op_t` wake slot (§8.5 line 1028), which the commands shut down so a
-// read blocked INSIDE the network stack returns at once -- a paused download
-// does not ride out its receive timeout. The worker alone records the
-// resulting PAUSED/CANCELLED state after the op returns, and alone reads and
-// closes its connections. The ops must not call back into abs_download_pump().
-//
-// Byte counters. RAM-backed between transitions; persisted at pause, cancel
-// and every state transition only (§8.2). They describe the *current file*;
-// the equal-weight per-track percentage a GUI computes from file_index and
-// file_count stays correct when byte sizes are unknown (-1).
-//
-// Tokens. The database has no token column. DOWNLOAD_FILE.source_url rows are
-// checked for same-origin against the job's normalized server and reject
-// userinfo, fragments and credential query parameters; a job's auth snapshot
-// lives in worker RAM for one attempt and is zeroed afterwards. Error strings
-// are scrubbed of control bytes and credential-looking runs before being
-// persisted (§8.4).
-//
-// Card generation guard. The database file's identity is recorded at init and
-// re-checked on every command and pump step: if the card was pulled, replaced
-// or the database was swapped underneath us, the queue marks its storage stale
-// and refuses everything until quiesce + re-init (the card-reopened path).
-// quiesce_storage() persists the active job in the restart-clean state, closes
-// the database and disarms the module; every successful re-init runs the §8.2
-// idempotent recovery and raises the card generation.
+// The card database owns the queue. Transactions update a FIFO mirror for the
+// worker and GUI. Byte counters live in RAM until the next transition. The
+// worker runs media ops outside the lock and owns their connections. Commands
+// set the stop flag and wake the HTTP slot; only the worker acknowledges stops.
+// Auth snapshots stay in RAM for one attempt. Replacing the card disarms the
+// queue until quiesce and recovery. See abs_download.h for the full contract.
 
 #include "abs_download.h"
 #include "src/system/net/network_ready.h"
@@ -1678,6 +1643,45 @@ bool abs_download_clear_finished_kind(const char *kind, char *error, size_t erro
 
 // Snapshot and status (§8.5)
 
+bool abs_download_transfers(abs_transfer_view_t *v) {
+	pthread_mutex_lock(&lock);
+	bool ok = armed && !storage_stale_locked();
+	if (ok && v->generation != snapshot_generation && jobs_count) {
+		int *p = realloc(v->positions, (size_t)jobs_count * sizeof(int));
+		if (p) v->positions = p;
+		else ok = false;
+	}
+	if (!ok) {
+		free(v->positions);
+		*v = (abs_transfer_view_t){0};
+	} else {
+		if (v->generation != snapshot_generation) {
+			v->generation = snapshot_generation;
+			v->card = card_generation;
+			v->active = active_id != 0;
+			v->count = v->active;
+			for (int i = 0; i < jobs_count; i++) {
+				if (jobs[i].id == active_id) v->positions[0] = i;
+				else if (jobs[i].state != ABS_DL_DONE && jobs[i].state != ABS_DL_CANCELLED)
+					v->positions[v->count++] = i;
+			}
+		}
+		v->revision = view_revision;
+		v->storage_paused = storage_paused;
+	}
+	pthread_mutex_unlock(&lock);
+	return ok;
+}
+
+bool abs_download_transfer_row(const abs_transfer_view_t *v, int index, abs_download_job_t *out) {
+	pthread_mutex_lock(&lock);
+	bool ok = armed && !stale && v->card == card_generation && v->generation == snapshot_generation &&
+		index >= 0 && index < v->count;
+	if (ok) *out = jobs[v->positions[index]];
+	pthread_mutex_unlock(&lock);
+	return ok;
+}
+
 bool abs_download_snapshot_update(abs_download_snapshot_t *out, bool *changed) {
 	if (!out) return false;
 	pthread_mutex_lock(&lock);
@@ -2788,19 +2792,10 @@ static void *worker_main(void *unused) {
 			break;
 		}
 		if (!pump_has_work_locked()) {
-			// Nothing to do: sleep until a command's signal, a wait expiry or
-			// the next turn re-pump — and pump once after ANY of them, because
-			// the §8.4 timer half and the §8.3 turn park must reach the pump
-			// even though pump_has_work only looks at row states. Every wait
-			// here is a release-wait (the mutex is dropped while sleeping), so
-			// commands never queue behind it.
+			// Recheck work after every wake, including a retry or shared-turn timeout.
 			struct timespec until;
 			if (!active_id && wait_blocked && !storage_paused) {
-				// §8.4, timer half: wake at the earliest WAITING_NETWORK
-				// expiry so a server that returned without any connectivity
-				// notification still gets its bounded automatic retry. The
-				// delay is clamped to [200 ms, the backoff] — never a hot
-				// spin, never a silently-forever sleep.
+				// Bound retries even when connectivity notifications stop.
 				long long expiry = wait_expiry_locked();
 				long long delay = expiry > 0 ? expiry - now_ms() : ABS_DL_WAIT_BACKOFF_MS;
 				if (delay > ABS_DL_WAIT_BACKOFF_MS) delay = ABS_DL_WAIT_BACKOFF_MS;
@@ -2808,11 +2803,12 @@ static void *worker_main(void *unused) {
 				deadline_in_ms(&until, (unsigned int)delay);
 				pthread_cond_timedwait(&work_cv, &lock, &until);
 			} else if (turn_wait) {
-				// §8.3 line 558: the head file/finalize step is parked because
-				// another downloader holds the shared turn. Re-pump on the
-				// bounded cadence; a stop command's condvar signal cuts in at
-				// once, and its acknowledgement never needs the turn.
+				// An active transfer is waiting for the shared turn.
 				deadline_in_ms(&until, ABS_DL_TURN_POLL_MS);
+				pthread_cond_timedwait(&work_cv, &lock, &until);
+			} else if (armed && !stale && !storage_paused && network_enabled() && first_queued_locked()) {
+				// At boot the Wi-Fi notification can precede a usable interface.
+				deadline_in_ms(&until, 5000);
 				pthread_cond_timedwait(&work_cv, &lock, &until);
 			} else {
 				pthread_cond_wait(&work_cv, &lock);

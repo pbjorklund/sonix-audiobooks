@@ -46,6 +46,7 @@
 #include "src/gui/library/imageview.h"
 #include "src/gui/library/textview.h"
 #include "src/gui/shell/morepage.h"
+#include "src/gui/streaming/downloadqueue.h"
 #include "src/gui/shell/popover.h"
 #include "src/gui/nowplaying/trackmenu.h"
 #include "src/gui/library/music.h"
@@ -675,10 +676,8 @@ void gui_init(gui_config_t *cfg) {
 	gearboypage_init(cfg);
 	flappybird_init(cfg);
 	metronomepage_init(cfg);
-	// before morepage: the books tile opens the shelf, and the shelf opens the
-	// reader.
+	// More opens the shelf, which opens the reader.
 	ebookreader_init(cfg);
-	// before ebookpage: its corner button opens the bookmarks
 	ebookmarkspage_init(cfg);
 	ebooksettings_init(cfg); // likewise: the other corner button opens this
 	ebookpage_init(cfg);
@@ -687,7 +686,8 @@ void gui_init(gui_config_t *cfg) {
 	imageview_init(cfg); // likewise, for a picture
 	filespage_init(cfg);
 	streaming_init(cfg);
-	main_menu_init(cfg); // TIDAL and Audiobookshelf screens now exist.
+	downloadqueue_init(cfg);
+	main_menu_init(cfg);
 
 	player_init(cfg);
 

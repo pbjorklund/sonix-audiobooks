@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "tidal.h"
+#include "tidal_disc.h"
 #include "src/system/library/metadata.h"
 
 typedef struct {
@@ -65,19 +66,6 @@ static int track_match_rank(const tidal_track_t *track, const char *stem, size_t
 	if (len == name_len && !strncasecmp(stem, name, len)) return 2;
 	// Two fuzzy matches are ambiguous, even if one is closer.
 	return similar_title(stem, len, name, name_len) ? 1 : 0;
-}
-
-static int linked_disc_folder(const char *name) {
-	if (strlen(name) > 12) return 0;
-	const char *number;
-	if (!strncasecmp(name, "CD", 2)) number = name + 2;
-	else if (!strncasecmp(name, "Disc", 4)) number = name + 4;
-	else return 0;
-	while (*number == ' ' || *number == '-') number++;
-	if (*number < '0' || *number > '9') return 0;
-	char *end;
-	long disc = strtol(number, &end, 10);
-	return !*end && disc >= 1 && disc <= 99 ? (int)disc : 0;
 }
 
 static bool linked_tags_match(const song_metadata_t *tags, const tidal_album_t *album,

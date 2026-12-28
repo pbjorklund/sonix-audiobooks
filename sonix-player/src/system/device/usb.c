@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "src/system/streaming/abs_download.h"
+#include "src/system/streaming/tidalkeep.h"
 #include "src/system/streaming/abs_episode_stream.h"
 #include "src/system/streaming/audiobookshelf.h"
 #include "src/system/library/audiobookdb.h"
@@ -709,13 +710,9 @@ static void storage_export(void) {
 	device_state_note_storage_gone();
 	audio_stop();
 
-	// §8.5, this wave: the export is a deliberate card removal. The download
-	// queue stops first: the active media op is woken through its slot, the
-	// worker acknowledges -- the engine holds no queue mutex across that join
-	// and we hold only storage_lock here, which the worker never takes -- and
-	// the queue's database closes before the library and audiobook databases
-	// below it do. The unmount then cannot fail on a queue descriptor, and
-	// storage_restore() re-arms the queue when the card comes back.
+	// Invalidate outstanding keeps before this mount can refer to another card.
+	tidalkeep_cancel_all();
+	// Wake and join ABS before closing the databases or unmounting the card.
 	abs_episode_stream_quiesce();
 	abs_download_quiesce_storage();
 

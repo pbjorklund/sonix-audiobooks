@@ -38,6 +38,7 @@
 #include "src/system/core/panel.h"
 #include "src/system/streaming/abs_cover.h"
 #include "src/system/streaming/abs_download.h"
+#include "src/system/streaming/tidalkeep.h"
 #include "src/system/streaming/abs_episode_stream.h"
 #include "src/system/streaming/audiobookshelf.h"
 #include "src/system/streaming/qobuzcache.h"
@@ -816,15 +817,9 @@ static void card_databases_detach(void) {
 	device_state_note_storage_gone();
 	audio_stop();
 
-	// §8.5, this wave: before any card database closes and before the mount is
-	// taken down, the download queue is asked for quiescence: the active media
-	// op is woken through its slot, the worker acknowledges, and the queue's
-	// database closes beside the others. Nothing held along this path is a
-	// lock the waiting worker or its acknowledgement needs (the engine releases
-	// its own queue mutex across the join; card_lock, taken by our callers, is
-	// a card-state mutex the worker never touches -- not a UI or SQLite lock).
-	// On the card-reopen path card_databases_attach() re-arms the queue, so no
-	// snapshot from before the removal can survive the cycle.
+	// Invalidate outstanding keeps before this mount can refer to another card.
+	tidalkeep_cancel_all();
+	// Wake and join ABS before closing the databases or unmounting the card.
 	abs_episode_stream_quiesce();
 	abs_download_quiesce_storage();
 

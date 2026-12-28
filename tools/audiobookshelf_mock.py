@@ -512,7 +512,7 @@ class Handler(BaseHTTPRequestHandler):
                 if status == "value" and saved.get("isFinished"):
                     continue
                 episodes.append(episode)
-        if self.podcast_smoke:
+        if self.podcast_smoke and not (self.media_dir / "latest-archive").exists():
             pending = (self.media_dir / "hold-podcast-download").exists()
             episodes = [episode for episode in episodes if episode["id"] == "pod41-ep-001" or
                         (pending and episode["id"] == "pod41-ep-002")]
@@ -781,7 +781,8 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(.1)
             self.send_media_file(episode_file, file_token)
             return
-        if item_id == "pod-41" and file_token == "258638762231958" and episode_file is not None:
+        if episode_file and ((item_id == "pod-41" and file_token == "258638762231958") or
+                             (item_id.startswith("pod-") and (self.media_dir / "latest-archive").exists())):
             self.send_media_file(episode_file, file_token)
             return
         if file_token == "gi2g":
@@ -871,11 +872,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_bytes(200, cover.read_bytes(), "image/jpeg")
 
     def serve_episode_refresh(self):
-        """GET /api/podcasts/:id/episode/:episodeId (non-expanded shape).
-
-        ABS v2.38.0 PodcastEpisode.toOldJSON: `audioFile`, no top-level
-        audioTrack/size/duration.
-        """
+        """ABS v2.38.0 non-expanded episode: audioFile without top-level audioTrack, size or duration."""
         parts = urlparse(self.path).path.split("/")
         if len(parts) < 6:
             self.send_error_json("not found", 404)
@@ -888,7 +885,8 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             old_json = json.loads(json.dumps(episode))
             episode_file = self.smoke_media()
-            if show_id == "pod-41" and episode_id in ("pod41-ep-001", "pod41-ep-002") and episode_file is not None:
+            if episode_file and ((show_id == "pod-41" and episode_id in ("pod41-ep-001", "pod41-ep-002")) or
+                                 (self.media_dir / "latest-archive").exists()):
                 metadata = old_json["audioFile"]["metadata"]
                 metadata["size"] = episode_file.stat().st_size
                 if episode_file.suffix == ".m4a":

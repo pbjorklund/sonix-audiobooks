@@ -689,6 +689,8 @@ static void podcast_episode_tests(void) {
 	abs_profiles_snapshot_wipe(&auth);
 }
 
+#include "audiobookshelf-latest-test.inc"
+
 static void podcast_catalogue_tests(void) {
 	abs_auth_snapshot_t auth;
 	assert(audiobookshelf_browse_credentials(&auth));
@@ -719,22 +721,7 @@ static void podcast_catalogue_tests(void) {
 	expect_str("search route", captured_path(), "/api/libraries/lib/search?q=show%20%26%20host&limit=2");
 	expect_str("podcast search result", results[0].id, "show-1");
 	assert(more);
-	snprintf(spy.body, sizeof(spy.body), "{\"episodes\":[{\"id\":\"ep\",\"libraryItemId\":\"show\","
-		"\"podcastId\":\"internal\",\"title\":\"Episode\",\"publishedAt\":1700000000000,\"duration\":60}]}");
-	abs_episode_row_t episodes[2];
-	expect_int("latest episodes", audiobookshelf_latest_episodes(&auth, "lib", 2, episodes, 2, &more, NULL), 1);
-	expect_str("latest route", captured_path(), "/api/libraries/lib/recent-episodes?limit=2&page=2");
-	expect_str("episode parent", episodes[0].show_id, "show");
-	expect_str("episode identity", episodes[0].episode_id, "ep");
-	assert(episodes[0].published_ms == 1700000000000LL && !more);
-	spy_oversize = true;
-	expect_int("truncated latest page retried as two half pages",
-		audiobookshelf_latest_episodes(&auth, "lib", 2, episodes, 2, &more, NULL), 2);
-	expect_str("second half preserves logical offset", captured_path(),
-		"/api/libraries/lib/recent-episodes?limit=1&page=5");
-	assert(more);
-	snprintf(spy.body, sizeof(spy.body), "{\"episodes\":null}");
-	expect_int("malformed episode list", audiobookshelf_latest_episodes(&auth, "lib", 0, episodes, 2, &more, NULL), -1);
+	latest_window_tests(&auth);
 	abs_profiles_snapshot_wipe(&auth);
 }
 
@@ -1173,6 +1160,15 @@ int main(int argc, char **argv) {
 	live_search();
 	abs_auth_snapshot_t auth;
 	assert(audiobookshelf_browse_credentials(&auth));
+	abs_episode_row_t latest[ABS_PAGE_LIMIT];
+	bool more = false;
+	expect_int("Latest first page", audiobookshelf_latest_episodes(&auth, "lib-pod-2", 0, latest, 40, &more, NULL), 40);
+	assert(more);
+	expect_str("episode 40", latest[39].episode_id, "podtalk3-ep-006");
+	expect_int("Latest final page", audiobookshelf_latest_episodes(&auth, "lib-pod-2", 1, latest, 40, &more, NULL), 10);
+	assert(!more);
+	expect_str("episode 41", latest[0].episode_id, "pod41-ep-005");
+	expect_str("episode 50", latest[9].episode_id, "podtalk2-ep-003");
 	abs_episode_row_t *episodes = NULL;
 	expect_int("41-episode show", audiobookshelf_show_episodes(&auth, "pod-41", NULL, &episodes, NULL), 41);
 	for (int i = 0; i < 41; i++) expect_str("show parent", episodes[i].show_id, "pod-41");
@@ -1189,7 +1185,6 @@ int main(int argc, char **argv) {
 	expect_int("offline stream open", audiobookshelf_show_episodes(&auth, "offline-stream-sentinel", NULL, &episodes, &status), -1);
 	assert(!episodes && status == 0);
 	abs_episode_row_t row;
-	bool more;
 	expect_int("offline buffered request", audiobookshelf_latest_episodes(&auth, "offline-http-sentinel", 0, &row, 1, &more, NULL), -1);
 	assert(remove(flag) == 0);
 	expect_int("reconnect", audiobookshelf_show_episodes(&auth, "pod-41", NULL, &episodes, NULL), 41);

@@ -13,6 +13,7 @@ void tidalpage_init(gui_config_t *cfg);
 
 // The main page, for the streaming grid.
 extern lv_obj_t *tidal_screen;
+extern const char *const tidal_quality_labels[4];
 
 // Opens the track list of a Tidal album from outside: the player's "show album"
 // when what is playing came from Tidal. False when it cannot be done (not

@@ -71,7 +71,9 @@ The indicator is hidden for music. Its label reads a small in-memory snapshot; i
 
 ## Audiobookshelf podcasts
 
-Open **Streaming → Audiobookshelf → Podcasts**, then choose a podcast library. **Shows** lists the library's shows and lets you search by show name. **Latest episodes** lists recent unfinished episodes. Open an episode to play it, queue a download, or mark it heard or unheard.
+Open **Streaming → Audiobookshelf → Podcasts**, then choose a podcast library. **Shows** lists the library's shows and lets you search by show name. **Latest episodes → To hear** shows the 50 newest unfinished episodes across all shows in that library. Open an episode to play it, queue a download, or mark it heard or unheard.
+
+In **Latest episodes**, choose **⋮ → Download unfinished episodes** to queue from those 50, even from the second page. Sonix skips episodes already saved or queued without adding older ones in their place. To download every unfinished episode of one show, open it under **Shows** and use the same action. Neither action removes existing downloads or cancels earlier requests.
 
 Play uses the SD copy when one is available. Otherwise it reads the episode from Audiobookshelf over Wi-Fi. MP3 can start while the file arrives; a container that needs metadata at the end may take longer to prepare. This uses the Audiobookshelf profile, not a Podcast Index key. Server transcoding and subscription management are not supported.
 

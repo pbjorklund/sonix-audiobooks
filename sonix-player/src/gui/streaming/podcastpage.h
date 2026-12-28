@@ -63,12 +63,15 @@ void podcastpage_set_browsing(const podcast_feed_t *feed);
 void podcastpage_feed_play(int index);
 // Puts episode `index` after the one playing. False when it cannot.
 bool podcastpage_feed_play_next(int index);
-// Keeps episode `index` on the card, in the folder named after `feed_title`,
-// with the card that follows the download.
+// Keeps an episode in the folder named after `feed_title`.
 void podcastpage_feed_download(int index, const char *feed_title);
-// The same for several episodes of the list, one after the other behind the
-// same card. Those already on the card are left out.
+// Keeps missing episodes in selection order.
 void podcastpage_feed_download_many(const int *indices, int count, const char *feed_title);
+// GUI-thread access to the native Podcasts queue, active first.
+int podcastpage_downloads(unsigned *revision, int *percent);
+const char *podcastpage_download_title(unsigned revision, int index);
+void podcastpage_cancel_download(unsigned revision, int index, bool all);
+
 // An episode of the catalogue left halfway that is not in the list drawn:
 // its podcast's list is asked for, and it plays with the ones after it.
 void podcastpage_resume(const podcaststate_t *state);

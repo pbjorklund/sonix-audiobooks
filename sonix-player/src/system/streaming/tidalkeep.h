@@ -15,8 +15,7 @@
 //
 // The queue lives in memory: what is already finished is on the card and
 // survives a restart, while an interrupted batch has to be asked for again
-// (the album entry is still there to tap). Failed items stay in a bounded
-// failed list that "retry failed downloads" can put back on the queue.
+// (the album entry is still there to tap). Failed items can be retried.
 // ---------------------------------------------------------------------------
 
 typedef struct {
@@ -24,7 +23,9 @@ typedef struct {
 	int done;     // finished and kept in this session
 	int failed;   // gave up after the retry budget
 	long current; // the track downloading right now, 0 when none
-	bool active;  // a batch is running (pending > 0 or a download is in flight)
+	bool active;  // outstanding work, including paused and collecting
+	bool paused, collecting, storage_paused;
+	unsigned revision;
 } tidalkeep_state_t;
 
 typedef enum {
@@ -41,6 +42,28 @@ bool tidalkeep_quality_differs(int kept_quality, int requested_quality);
 
 // A snapshot of the queue, safe to call from the GUI thread.
 tidalkeep_state_t tidalkeep_state(void);
+
+// Rows are current first, then queued and failed. A ticket identifies one
+// enqueue, even if the same track is cancelled and added again under a menu.
+typedef struct {
+	long id;
+	unsigned ticket;
+	char title[2 * TIDAL_TITLE_MAX + 4];
+	int quality;
+	bool finishing;
+} tidalkeep_row_t;
+
+bool tidalkeep_row(unsigned revision, int index, tidalkeep_row_t *out);
+int tidalkeep_quality_count(int quality);
+bool tidalkeep_cancel(unsigned ticket);
+void tidalkeep_cancel_all(void);
+void tidalkeep_pause(bool pause);
+
+// Cancel-all invalidates the producer under the same lock as insertion.
+unsigned tidalkeep_begin_collection(void);
+bool tidalkeep_collecting(unsigned token);
+tidalkeep_enqueue_result_t tidalkeep_collect(unsigned token, const tidal_track_t *track);
+bool tidalkeep_end_collection(unsigned token);
 
 // Puts every failed item back on the queue.
 void tidalkeep_retry_failed(void);
@@ -61,6 +84,12 @@ typedef enum { TIDALKEEP_IDLE, TIDALKEEP_QUEUED, TIDALKEEP_ACTIVE } tidalkeep_ac
 tidalkeep_activity_t tidalkeep_activity(long track_id, const char *album_id);
 
 int tidalkeep_quality(void);
-void tidalkeep_set_quality(int value);
+bool tidalkeep_low_space(void);
+// A nonzero token belongs to the album collector. Only the keep worker uses zero.
+bool tidalkeep_import_active(unsigned token);
+// Return 1 for a new link, 0 for an obsolete request or -1 on a card error.
+int tidalkeep_publish_import(const tidal_track_t *track, const char *path, unsigned token);
+// Retarget unfinished transfers. An explicitly confirmed replacement keeps its approved quality.
+bool tidalkeep_set_quality(int value);
 
 #endif /* TIDALKEEP_H */

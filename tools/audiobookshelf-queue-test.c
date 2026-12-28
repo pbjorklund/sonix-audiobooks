@@ -1,26 +1,5 @@
-// Focused §8 foundation tests for the WS2 download queue (Bob spec §8.1–8.2).
-//
-// No GUI code and no LVGL here; no HTTP either. The queue's media surface is
-// injected through abs_download_ops_t with fake transfer callbacks that write
-// real small files into a temporary sandbox card, so the durable state machine
-// runs under ASan/UBSan exactly as bob §8.5's test row asks: schema, no-token
-// persistence, capacity and dedup, pause/resume/cancel/remove/retry, the
-// FINALIZING sync barrier, bounded network waiting with the FIFO suspension,
-// the card-generation guard, crash/restart recovery, and the §8.5 storage
-// lifecycle this wave wires: boot-shape init (worker on, no page anywhere)
-// running real jobs, quiesce of an active blocked op without a deadlock, the
-// competing-quiesce shapes of the three lifecycle callers, and the
-// card-reopen generation over a stale racing response.
-//
-// Crash simulation forks: the child drives the queue to a chosen point and
-// then _exit()s without quiescing (no cleanup, no flush — the closest a test
-// can come to pulling power), and the parent re-opens the card and checks the
-// §8.2 recovery table. The child's _exit skips the ASan leak check on purpose:
-// it models a crash, not a clean run.
-//
-// The real implementations behind the fake ops (expanded-identity fetch,
-// per-file HTTP transfer, finalize/manifest writer, acknowledgement reset)
-// are the later M3 waves; see .specs/forge-m3-store-report.md.
+// Fake media operations and real temporary cards exercise queue recovery.
+// Crash tests use _exit in the child to simulate pulling power without cleanup.
 
 #include "src/system/db/sqlite3.h"
 #include "src/system/streaming/abs_download.h"
@@ -1178,12 +1157,19 @@ static void test_capacity_dedup(void) {
 	bool changed = true;
 	CHECK(abs_download_snapshot_update(&snap, &changed) && !changed, "idle large snapshot recopied\n");
 
+	abs_transfer_view_t view = {0};
+	abs_download_job_t row;
+	CHECK(abs_download_transfers(&view) && view.count == MANY_JOBS, "transfer count\n");
+	CHECK(abs_download_transfer_row(&view, 30, &row) && row.id == ids[30], "transfer identity\n");
 	bool deduped = false;
 	long long again = 0;
 	abs_download_enqueue_t dup = book_req(itemname(30), "Book 30", FAKE_DEST);
 	CHECK(abs_download_enqueue_book(&dup, &again, &deduped, err, sizeof(err)) && deduped && again == ids[30],
 		"large queue duplicate did not reuse the row\n");
 	CHECK(abs_download_cancel(ids[30], err, sizeof(err)), "cancel failed: %s\n", err);
+	CHECK(!abs_download_transfer_row(&view, 30, &row), "stale transfer position resolved\n");
+	CHECK(abs_download_transfers(&view) && view.count == MANY_JOBS-1 && abs_download_transfer_row(&view, 30, &row) && row.id == ids[31], "cancelled row visible\n");
+	free(view.positions);
 	CHECK(abs_download_enqueue_book(&dup, &again, &deduped, err, sizeof(err)) && !deduped && again != ids[30],
 		"terminal history blocked a re-enqueue\n");
 	CHECK(abs_download_snapshot_update(&snap, &changed) && changed && snap.job_count == MANY_JOBS + 1,
@@ -1620,12 +1606,19 @@ static void test_card_generation(void) {
 static void test_worker_thread(void) {
 	printf("worker thread... ");
 	const char *root = mkcard("thread");
+	char flag[600];
+	snprintf(flag, sizeof(flag), "%s/offline", root);
+	FILE *offline = fopen(flag, "w");
+	CHECK(offline && !fclose(offline) && !setenv("SONIX_TEST_OFFLINE_FLAG", flag, 1), "offline fixture\n");
 	fake_reset();
 	abs_download_config_t cfg = make_config(root, true);
 	CHECK(abs_download_init(&cfg), "init\n");
 
 	enqueue_book("w9a", "Thread 1");
 	enqueue_book("w9b", "Thread 2");
+	usleep(150000);
+	CHECK(!abs_download_busy() && !file_writes[1], "download began offline\n");
+	CHECK(!unlink(flag), "bring interface up without a second wake\n");
 	bool both_done = false;
 	for (int i = 0; i < 20000 && !both_done; i++) {
 		abs_download_snapshot_t snap __attribute__((cleanup(abs_download_snapshot_release))) = {0};
@@ -1646,6 +1639,7 @@ static void test_worker_thread(void) {
 		  file_writes[3]);
 
 	abs_download_quiesce_storage(); // joins the thread before the card closes
+	unsetenv("SONIX_TEST_OFFLINE_FLAG");
 	printf("ok\n");
 }
 

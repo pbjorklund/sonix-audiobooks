@@ -27,11 +27,7 @@ LARGE_TEXT=${SONIX_ABS_LARGE_TEXT:-0}
 fail() { printf 'Audiobookshelf smoke test: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"; }
 
-# §14.6: the smoke accepts SONIX_ABS_FIXTURE; default keeps §14.1 meaning. Fail
-# fast on an unknown alias before building; the mock enforces provenance/hash
-# integrity exactly at serve time. The gate runs after fail() is defined (it
-# must never die with the exit-127 "command not found" instead) and exits 2 to
-# match the mock's own integrity-gate code.
+# Check the alias before building. The server verifies the fixture hash.
 export SONIX_ABS_FIXTURE
 SONIX_ABS_FIXTURE="${SONIX_ABS_FIXTURE:-pinned-3563d49}"
 case "$SONIX_ABS_FIXTURE" in
@@ -80,6 +76,7 @@ local_catalog_ready() {
 	[[ $(sqlite3 "$DB" "SELECT COUNT(*) FROM AUDIOBOOK_TABLE WHERE name='The Mock Journey';" 2>/dev/null) == 1 ]]
 }
 
+durable_paused_session() { [[ $(sqlite3 "$DB" 'SELECT count(*) FROM ABS_HISTORY WHERE played > 0') == 1 ]]; }
 progress_uploaded() {
 	[[ -s "$PROGRESS_FILE" ]] || return 1
 	if [[ "$LOCAL_PROGRESS" == 1 ]]; then
@@ -215,13 +212,13 @@ export DISPLAY SDL_VIDEODRIVER=x11
 		./sonix_player_host >"$WORK/player.stdout" 2>&1
 ) &
 PLAYER_PID=$!
+wait_for "simulator event loop" 120 grep -qs 'Entering main event loop' "$WORK/player.log"
 for ((i = 0; i < 100; i++)); do
 	WINDOW=$(xdotool search --onlyvisible --pid "$PLAYER_PID" 2>/dev/null | head -n 1 || true)
 	[[ -n "$WINDOW" ]] && break
 	sleep 0.1
 done
 [[ -n "$WINDOW" ]] || fail "the simulator window did not appear"
-sleep 1
 
 # §14.3: the layout stays the R1 panel shape in both text modes, and the fonts
 # module runs the mode the config asked for -- large text re-points the whole
@@ -397,11 +394,7 @@ if [[ "$EXISTING" == 1 ]]; then
 	exit 0
 fi
 
-# Walk out to the Home grid. The §9.2 chain is one screen longer: the queue
-# pops to the DETAIL (its §9.2 reload re-fetches the model), the detail pops
-# to the ABS page where the back-return redraws the books view with no
-# request, and the page's own back-guard turns the next chevron into the
-# in-page libraries step; the two after that pop Streaming and Home.
+# Walk back from the queue through the book detail and library to Home.
 sleep 2                # let the success toast release the back button
 click 43 88 2          # the queue screen -> the detail
 click 43 88 2          # the detail -> the ABS page (the back-return redraw, no request)
@@ -446,7 +439,6 @@ PY
 if [[ "$OFFLINE_RESTART" == 1 ]]; then
 	wait_for "failed upload retained" 200 grep -q 'saved checkpoint retained' "$WORK/player.log"
 	[[ ! -s "$PROGRESS_FILE" ]] || fail "server accepted progress during outage"
-	durable_paused_session() { [[ $(sqlite3 "$DB" 'SELECT count(*) FROM ABS_HISTORY WHERE played > 0') == 1 ]]; }
 	wait_for "durable paused session" 100 durable_paused_session
 	[[ ! -s "$WORK/progress.sessions.json" ]] || fail "server accepted history during outage"
 	sleep 2                # allow the idle UI poll to draw the retry status
@@ -454,15 +446,20 @@ if [[ "$OFFLINE_RESTART" == 1 ]]; then
 	kill -TERM "$PLAYER_PID"
 	wait "$PLAYER_PID" || true
 	PLAYER_PID=""
-	# No playback action on the restarted player: reconnect alone must drain it.
+	# Simulate a lease arriving after the radio notification, without playing.
+	touch "$WORK/no-address"
 	rm -f "$WORK/progress.offline"
 	(
 		cd "$RUN"
 		exec env SONIX_SD_ROOT="$SD" SONIX_CONFIG="$CONFIG" SONIX_EBOOK_CONFIG="$WORK/ebook_config.ini" \
 			SONIX_LOG="$WORK/restart.log" ALSA_CONFIG_PATH="$ASOUND" SONIX_AUDIOBOOKSHELF_PROFILES="$WORK/audiobookshelf-profiles.ini" \
+			SONIX_TEST_OFFLINE_FLAG="$WORK/no-address" \
 			./sonix_player_host >"$WORK/restart.stdout" 2>&1
 	) &
 	PLAYER_PID=$!
+	wait_for "offline restart" 100 grep -qs 'Entering main event loop' "$WORK/restart.log"
+	[[ ! -s "$PROGRESS_FILE" && ! -s "$WORK/progress.sessions.json" ]] || fail "uploaded before the interface was ready"
+	rm "$WORK/no-address"
 	wait_for "offline checkpoint uploaded after restart" 900 progress_uploaded
 	wait_for "offline history uploaded after restart" 900 history_uploaded
 	printf 'Audiobookshelf offline smoke passed: failed upload survived restart and uploaded without resuming playback.\n'

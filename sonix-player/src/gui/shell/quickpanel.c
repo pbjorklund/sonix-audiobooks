@@ -1,4 +1,5 @@
 #include "quickpanel.h"
+#include "src/gui/streaming/downloadqueue.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -1878,11 +1879,7 @@ static void open_page(lv_obj_t *screen) {
 		return;
 	}
 
-	// The player is a sheet on the top layer, not a page: with it up, loading a
-	// screen leaves the page behind the sheet, and closing the sheet puts its
-	// own opener back, taking the page away again. So the sheet goes down
-	// first, and leaving the page comes back into it -- the same route the
-	// player's own menu takes to the queue and the track details.
+	// Lower the player sheet first and restore it on Back.
 	bool from_player = player_sheet_is_open();
 	if (from_player) {
 		player_sheet_close(false);
@@ -1897,6 +1894,13 @@ static void open_page(lv_obj_t *screen) {
 }
 
 static void open_page_cb(lv_event_t *e) { open_page(lv_event_get_user_data(e)); }
+
+static void downloads_clicked(lv_event_t *e) {
+	(void)e;
+	if (press_dragged) return;
+	open_page(downloadqueue_screen);
+	long_press_consumed = false;
+}
 
 // A bare glyph button for the transport row.
 static lv_obj_t *make_flat_button(lv_obj_t *parent, int size, lv_event_cb_t cb) {
@@ -2020,10 +2024,7 @@ void quickpanel_init(gui_config_t *cfg) {
 	card_h_base = card_h;
 	card_top = top_inset;
 	lv_obj_set_flex_flow(controls_card, LV_FLEX_FLOW_COLUMN);
-	// Brightness under the buttons; the buttons take the height above it and
-	// their rows are centred in it, so a single row of four sits midway between
-	// the top of the card and the slider. A fixed height and not a share of the
-	// card, so the slider stays where it is while the card stretches.
+	// Reserve a fixed strip below the controls for brightness and downloads.
 	lv_obj_set_flex_align(controls_card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 	lv_obj_set_style_pad_gap(controls_card, CARD_ROW_GAP, 0);
 	int row_h = card_h - 2 * CARD_PADDING - BRIGHT_ROW_H - CARD_ROW_GAP;
@@ -2123,11 +2124,7 @@ void quickpanel_init(gui_config_t *cfg) {
 	lv_obj_set_style_bg_opa(bright_row, 0, 0);
 	lv_obj_set_style_border_width(bright_row, 0, 0);
 	lv_obj_set_style_pad_all(bright_row, 0, 0);
-	// The knob is 26 px across and centred on the value, so at full scale half of
-	// it falls past the end of the track; the row clips its children, which would
-	// slice the knob down the middle. Keeping the track 13 px short of the row's
-	// right edge gives it room.
-	lv_obj_set_style_pad_right(bright_row, 13, 0);
+	// Leave room for the slider knob at full brightness.
 	lv_obj_set_style_pad_gap(bright_row, 18, 0);
 	lv_obj_set_scrollable(bright_row, false);
 	lv_obj_set_event_bubble(bright_row, true);
@@ -2158,6 +2155,12 @@ void quickpanel_init(gui_config_t *cfg) {
 	lv_obj_set_ext_click_area(brightness_slider, 18);
 	lv_obj_add_event_cb(brightness_slider, brightness_changed_cb, LV_EVENT_VALUE_CHANGED, NULL);
 	lv_obj_add_event_cb(brightness_slider, brightness_released_cb, LV_EVENT_RELEASED, NULL);
+	lv_obj_t *downloads = make_flat_button(bright_row, BRIGHT_ROW_H, downloads_clicked);
+	lv_obj_set_event_bubble(downloads, true);
+	lv_obj_t *arrow = lv_image_create(downloads);
+	lv_image_set_src(arrow, &icon_download);
+	lv_obj_add_style(arrow, &theme_style_icon, 0);
+	lv_obj_center(arrow);
 
 	// The buttons past the eighth. A window outside the flex, starting where the
 	// first two lines end, opens as tall as the stretch while the slider moves
@@ -2187,12 +2190,7 @@ void quickpanel_init(gui_config_t *cfg) {
 	lv_obj_set_flex_flow(extra_row, LV_FLEX_FLOW_ROW_WRAP);
 	lv_obj_set_flex_align(extra_row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-	// The handle: a short line in the band under the slider -- the room the
-	// card gains for it and the card's bottom padding -- which travels down
-	// with the edge as the card stretches. The line is what is seen; the strip
-	// round it, the whole band high, is what a tap finds, and a tap folds or
-	// stretches the card. Presses bubble on to the sheet, so a drag starting on
-	// it is the same drag as anywhere else.
+	// The handle in the band under the slider stretches the card.
 	expand_handle = lv_obj_create(controls_card);
 	lv_obj_set_ignore_layout(expand_handle, true);
 	lv_obj_set_size(expand_handle, 160, HANDLE_ROOM + CARD_PADDING);

@@ -6,13 +6,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-// 1000 eligible rows plus one finished and one already on the card.
+// A full show has 1000 eligible rows. Latest sees one local finish and one saved row in its first 50.
 enum { CATALOGUE_SIZE = 1002 };
 static bool progress_ok = true, fail_second_page;
 
 static void episode_row(abs_episode_row_t *row, int i, bool latest) {
 	*row = (abs_episode_row_t){0};
-	strcpy(row->show_id, latest && i >= 500 ? "another-show" : "show");
+	strcpy(row->show_id, latest && i % 2 ? "another-show" : "show");
 	snprintf(row->episode_id, sizeof(row->episode_id), "episode-%d", i);
 	snprintf(row->title, sizeof(row->title), "Episode %d", i);
 }
@@ -31,6 +31,8 @@ int audiobookshelf_latest_episodes(const abs_auth_snapshot_t *auth, const char *
 	int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op) {
 	(void)auth; (void)op;
 	assert(!strcmp(library, "library"));
+	// Simulate a source that keeps offering full pages past the Latest window.
+	assert(cap == ABS_PAGE_LIMIT && page >= 0 && page <= 1);
 	if (fail_second_page && page == 1) return -1;
 	int n = 0;
 	for (int i = page * cap; n < cap && i < CATALOGUE_SIZE; i++) episode_row(&out[n++], i, true);
@@ -93,12 +95,13 @@ int main(int argc, char **argv) {
 		progress_ok = true;
 	}
 	assert(abs_episode_queue_unfinished(&auth, "owner", "library", show, NULL, &queued));
-	assert(queued == 1000 - (latest ? ABS_PAGE_LIMIT - 2 : 0));
+	assert(queued == (latest ? 50 - ABS_PAGE_LIMIT : 1000));
 	assert(abs_episode_queue_unfinished(&auth, "owner", "library", show, NULL, &queued) && !queued);
 	abs_download_quiesce_storage();
 	assert(abs_download_init(&cfg));
 	abs_download_snapshot_t snap = {0};
-	assert(abs_download_snapshot(&snap) && snap.job_count == 1000);
+	int expected_count = latest ? 48 : 1000;
+	assert(abs_download_snapshot(&snap) && snap.job_count == expected_count);
 	for (int i = 0; i < snap.job_count; i++) {
 		int index = i == 0 ? 0 : i + 2;
 		abs_episode_row_t expected;
@@ -109,5 +112,5 @@ int main(int argc, char **argv) {
 	}
 	abs_download_snapshot_release(&snap);
 	abs_download_quiesce_storage();
-	printf("%s: 1000 unique unfinished jobs survived reopening the queue\n", argv[2]);
+	printf("%s: %d unique unfinished jobs survived reopening the queue\n", argv[2], expected_count);
 }

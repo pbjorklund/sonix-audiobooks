@@ -421,6 +421,17 @@ void abs_download_snapshot_release(abs_download_snapshot_t *out);
 // Returns 0 while storage is unavailable, like the full snapshot.
 unsigned abs_download_revision(void);
 
+// A lightweight index for the cross-app queue. No copy of the large job mirror.
+// Zero-initialize and free positions on close. Active first, then FIFO, excluding
+// completed and cancelled jobs. A stale position never resolves on another card.
+typedef struct {
+	unsigned generation, card, revision;
+	bool storage_paused, active;
+	int count, *positions;
+} abs_transfer_view_t;
+bool abs_download_transfers(abs_transfer_view_t *view);
+bool abs_download_transfer_row(const abs_transfer_view_t *view, int index, abs_download_job_t *out);
+
 // ---------------------------------------------------------------------------
 // Worker (§8.1: one persistent worker, FIFO). Production runs the worker
 // thread enabled by config; the tests drive the same engine synchronously.

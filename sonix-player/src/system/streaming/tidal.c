@@ -119,6 +119,9 @@ static int quality = TIDAL_QUALITY_LOSSLESS;
 // Per-thread like http_last_error(), for the same reason: more than one worker
 // can have a request in flight and they must not overwrite each other's answer.
 static __thread char last_error[256];
+static __thread int read_status;
+
+int tidal_last_read_status(void) { return read_status; }
 
 const char *tidal_last_error(void) { return last_error; }
 
@@ -548,16 +551,11 @@ static bool token_is_fresh(void) {
 	return (long)time(NULL) + TOKEN_MARGIN_SECS < token_expires_at;
 }
 
-// Makes the request, parses the response, and fills last_error on failure. On
-// success the caller must free *body after it is done with *doc: the document
-// points into the text rather than copying it.
-//
-// Token renewal lives here and not in the callers, which is the only workable
-// place: twenty functions must not each remember to check expiry, and the case
-// that matters is not "the token expired by the local clock" but "Tidal says
-// no" -- this device's clock can be anything after a flat battery.
-static bool api_read(const char *url, char **body, json_doc_t *doc, bool collection) {
+// The caller owns *body until it frees the parsed document. Refresh here:
+// the device clock alone cannot tell us when the service rejects a token.
+static bool api_read(const char *url, char **body, json_doc_t *doc, bool collection, http_op_t *op) {
 	clear_error();
+	read_status = 0;
 
 	if (!tidal_configured()) {
 		set_error("%s", tr("api_keys_unavailable"));
@@ -579,31 +577,25 @@ static bool api_read(const char *url, char **body, json_doc_t *doc, bool collect
 		char headers[TIDAL_TOKEN_MAX + 128];
 		build_headers(headers, sizeof(headers));
 
-		// allow_empty_body is not about legitimate empty bodies: a 401 with an
-		// empty body -- which Tidal does send -- otherwise left here as "no
-		// response" and never reached the token refresh below. With a session
-		// whose expiry is unrecorded (token_is_fresh() says yes when it does not
-		// know) that path never recovered: every request failed with what looked
-		// like a network error, forever, until the account was signed out by hand.
+		// An empty 401 must still reach token refresh.
 		http_req_t req = {
 			.extra_headers = headers,
 			.accept = collection ? TIDAL_JSONAPI : NULL,
+			.op = op,
 			.want_error_body = true,
 			.allow_empty_body = true,
 		};
 
 		int status = 0;
-		size_t len = 0;
-		if (!http_request(url, &req, body, &len, TIDAL_BODY_LIMIT, TIDAL_TIMEOUT_SECS, &status)) {
+		bool received = http_request(url, &req, body, NULL, TIDAL_BODY_LIMIT, TIDAL_TIMEOUT_SECS, &status);
+		read_status = status;
+		if (!received) {
 			const char *why = http_last_error();
 			set_error("%s", why && why[0] ? why : tr("tidal_no_reply"));
 			return false;
 		}
 
-		// A 401 on the first pass means the token died before it said it would.
-		// Renew once and retry: retrying twice would be a loop, and a loop on a
-		// rejected token is one request per millisecond until someone pulls the
-		// plug.
+		// Renew just once to avoid looping on a rejected token.
 		if (status == 401 && attempt == 0) {
 			free(*body);
 			*body = NULL;
@@ -636,7 +628,7 @@ static bool api_read(const char *url, char **body, json_doc_t *doc, bool collect
 }
 
 static bool api_call(const char *url, char **body, json_doc_t *doc) {
-	return api_read(url, body, doc, false);
+	return api_read(url, body, doc, false, NULL);
 }
 
 // Success is read from the status code; some writes return no body.
@@ -1154,7 +1146,9 @@ static int fetch_list(const char *url, reader_fn read, void *out, int max) {
 	if (!api_call(url, &body, &doc)) {
 		return -1;
 	}
-	int count = read_items(&doc, json_root(&doc), read, out, max);
+	int root = json_root(&doc), items = json_get(&doc, root, "items");
+	int count = items >= 0 && doc.toks[items].type == JSON_ARRAY ? read_items(&doc, root, read, out, max) : -1;
+	if (count < 0) set_error("%s", tr("tidal_unreadable_tidal_reply"));
 	api_done(body, &doc);
 	return count;
 }
@@ -1237,9 +1231,7 @@ static int album_tracks(const char *album_id, const tidal_album_t *hint, int off
 	char encoded[64];
 	http_url_encode(album_id, encoded, sizeof(encoded));
 
-	// The album first, for the cover and artist to hand to the tracks: the rows
-	// of /albums/{id}/tracks do not repeat them, and without this extra call an
-	// album listing came out with no cover and no artist name.
+	// Album track rows may omit their artist and cover.
 	char url[768];
 	snprintf(url, sizeof(url), "%s/albums/%s?countryCode=%s", api_url, encoded, country());
 
@@ -1253,8 +1245,7 @@ static int album_tracks(const char *album_id, const tidal_album_t *hint, int off
 		read_album(&doc, json_root(&doc), &album);
 		api_done(body, &doc);
 	}
-	// If the album record does not arrive, carry on anyway: the tracks matter
-	// more than the cover, and most of them carry one themselves.
+	if (!album.id_text[0] || !strcmp(album.id_text, "0")) snprintf(album.id_text, sizeof(album.id_text), "%s", album_id);
 
 	snprintf(url, sizeof(url), "%s/albums/%s/tracks?countryCode=%s&limit=%d&offset=%d", api_url, encoded, country(),
 			 max, offset);
@@ -1265,10 +1256,9 @@ static int album_tracks(const char *album_id, const tidal_album_t *hint, int off
 	}
 
 	int items = json_get(&doc, json_root(&doc), "items");
-	int count = json_len(&doc, items);
-	if (count > max) {
-		count = max;
-	}
+	int count = items >= 0 && doc.toks[items].type == JSON_ARRAY ? json_len(&doc, items) : -1;
+	if (count < 0) set_error("%s", tr("tidal_unreadable_tidal_reply"));
+	if (count > max) count = max;
 	for (int i = 0; i < count; i++) {
 		int entry = json_at(&doc, items, i);
 		int wrapped = json_get(&doc, entry, "item");
@@ -1598,7 +1588,7 @@ static bool parse_bts(const char *text, tidal_stream_t *out) {
 	return true;
 }
 
-bool tidal_track_stream_quality(long track_id, int requested_quality, tidal_stream_t *out) {
+bool tidal_track_stream_quality(long track_id, int requested_quality, tidal_stream_t *out, http_op_t *op) {
 	clear_error();
 	if (!out) {
 		return false;
@@ -1613,16 +1603,13 @@ bool tidal_track_stream_quality(long track_id, int requested_quality, tidal_stre
 
 	char *body = NULL;
 	json_doc_t doc;
-	if (!api_call(url, &body, &doc)) {
+	if (!api_read(url, &body, &doc, false, op)) {
 		return false;
 	}
 
 	int root = json_root(&doc);
 
-	// What Tidal actually granted, which can be less than what was asked for:
-	// the subscription, the country or the track itself may not reach that
-	// level. Read from here and not from the request, or the player would show
-	// "24 bit" on a 16-bit file.
+	// Report what TIDAL granted, which may be lower than the requested quality.
 	out->bit_depth = (int)json_obj_long(&doc, root, "bitDepth", 0);
 	out->sample_rate = (int)json_obj_long(&doc, root, "sampleRate", 0);
 
@@ -1666,7 +1653,7 @@ bool tidal_track_stream_quality(long track_id, int requested_quality, tidal_stre
 }
 
 bool tidal_track_stream(long track_id, tidal_stream_t *out) {
-	return tidal_track_stream_quality(track_id, quality, out);
+	return tidal_track_stream_quality(track_id, quality, out, NULL);
 }
 
 bool tidal_dash_segment_url(const tidal_stream_t *stream, int number, char *out, size_t size) {
@@ -1723,17 +1710,17 @@ static int walk_saved_albums(tidal_album_t *out, int max, bool (*visit)(const ch
 		snprintf(url, sizeof(url), "%s" SAVED_ITEMS_PATH "%s%s%s", collection_url, query, cursor[0] ? "&page%5Bcursor%5D=" : "", cursor);
 		char *body = NULL;
 		json_doc_t doc;
-		if (!api_read(url, &body, &doc, true)) return -1;
+		if (!api_read(url, &body, &doc, true, NULL)) return -1;
 		int root = json_root(&doc), data = json_get(&doc, root, "data"), included = json_get(&doc, root, "included");
-		if (data < 0 || doc.toks[data].type != JSON_ARRAY) {
-			api_done(body, &doc);
-			break;
-		}
+		if (data < 0 || doc.toks[data].type != JSON_ARRAY) { api_done(body, &doc); break; }
 		for (int i = 0, len = json_len(&doc, data); i < len && (visit || count < max); i++) {
 			int link = json_at(&doc, data, i);
 			char type[32], id[TIDAL_ID_MAX];
-			if (!json_obj_str(&doc, link, "type", type, sizeof(type)) || strcmp(type, "albums") ||
-				!json_obj_str(&doc, link, "id", id, sizeof(id)) || !saved_album_id(id)) continue;
+			if (!json_obj_str(&doc, link, "type", type, sizeof(type)) || strcmp(type, "albums")) continue;
+			if (!json_obj_str(&doc, link, "id", id, sizeof(id)) || !saved_album_id(id)) {
+				if (visit) { api_done(body, &doc); set_error("%s", tr("tidal_album_without_id")); return -1; }
+				continue;
+			}
 			if (visit) {
 				if (!visit(id, user)) { api_done(body, &doc); return -1; }
 				continue;
@@ -1771,8 +1758,7 @@ static int walk_saved_albums(tidal_album_t *out, int max, bool (*visit)(const ch
 		if (!value) break;
 		size_t len = strcspn(value, "&#");
 		if (!len || len >= sizeof(cursor) || (strlen(cursor) == len && !strncmp(cursor, value, len))) break;
-		if (strspn(value, allowed) < len)
-			break;
+		if (strspn(value, allowed) < len) break;
 		snprintf(cursor, sizeof(cursor), "%.*s", (int)len, value);
 		// Stop once the first viewport can scroll, even when many more pages exist.
 		if (continuation && count >= 8) {

@@ -74,6 +74,7 @@ jobs:
           SONIX_PODCAST_SMOKE_FINISH=mark tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_SYNC=1 SONIX_PODCAST_SMOKE_ART=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_FILTERS=1 tools/audiobookshelf-podcast-smoke.sh
+          SONIX_PODCAST_SMOKE_LATEST=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_NAV_CACHE=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_ROW_DOWNLOAD=1 SONIX_PODCAST_SMOKE_ART=1 tools/audiobookshelf-podcast-smoke.sh
           SONIX_PODCAST_SMOKE_ROW_DOWNLOAD=1 SONIX_PODCAST_SMOKE_NO_DATE=1 tools/audiobookshelf-podcast-smoke.sh
@@ -123,6 +124,8 @@ jobs:
           tools/tidal-downloads-ui-smoke.sh home
           tools/tidal-downloads-ui-smoke.sh large-album
           tools/tidal-downloads-ui-smoke.sh queue-all
+          tools/tidal-downloads-ui-smoke.sh transfers
+          tools/tidal-downloads-ui-smoke.sh native
       - name: Check TIDAL download queue and R1 firmware tooling
         working-directory: ${{ github.workspace }}
         run: |

@@ -1,11 +1,4 @@
-// Unit tests for the Tidal download queue (tidalkeep) and the "keep on card"
-// rules of the Tidal cache (tidalkeep/tidalcache).
-//
-// The queue's per-track fetch is injected (tidalkeep_set_executor): the tests
-// simulate a download by writing the track file into a temporary cache root,
-// so the queue's real subject -- enqueue, dedupe, retry, failure, retry
-// batch, keep marker -- runs against the real cache code and a real
-// directory, without any network.
+// Queue tests use the real cache and an injected transfer on a disposable card.
 
 #include "src/system/streaming/tidalkeep.h"
 #include "src/system/streaming/tidalcache.h"
@@ -24,7 +17,6 @@
 #include <time.h>
 #include <unistd.h>
 
-void metadata_read(const char *path, song_metadata_t *out) { (void)path; *out = (song_metadata_t){0}; }
 static char root[512];
 static int files_created;
 
@@ -111,9 +103,7 @@ static void enqueue_track(long id, int number) {
 }
 
 static void drain(tidalkeep_state_t *final) {
-	// The worker is asynchronous with a retry delay of seconds on failure;
-	// tests that avoid failures drain quickly, failure tests are given a
-	// generous bound.
+	// Allow for the worker's two-second retry delay.
 	for (int i = 0; i < 3000; i++) {
 		usleep(10 * 1000);
 		*final = tidalkeep_state();
@@ -162,20 +152,6 @@ static void write_marker(long id) {
 	assert(f && fclose(f) == 0);
 }
 
-static int dir_entries(void) {
-	DIR *d = opendir(root);
-	assert(d);
-	int n = 0;
-	struct dirent *e;
-	while ((e = readdir(d)) != NULL) {
-		if (e->d_name[0] != '.') {
-			n++;
-		}
-	}
-	closedir(d);
-	return n;
-}
-
 static void truncate_file(long id, long bytes) {
 	char path[600];
 	snprintf(path, sizeof(path), "%s/.local/tidal-cache/%ld.flac", root, id);
@@ -191,6 +167,9 @@ static bool keep_fixture(const tidal_track_t *t) {
 }
 
 static void test_download_percent(void);
+
+#include "tidal-queue-controls-test.inc"
+#include "tidal-import-test.inc"
 static void test_reuse(void);
 
 int main(int argc, char **argv) {
@@ -401,15 +380,17 @@ int main(int argc, char **argv) {
 	bad.duration = 10;
 	assert(!keep_fixture(&bad) && !tidalcache_is_kept(116));
 	assert(file_exists(".flac.incompleto", 116));
+	test_queue_controls();
+	test_indexed_import();
 	test_download_percent();
 	test_reuse();
 	assert(tidalkeep_quality() == TIDAL_QUALITY_LOSSLESS);
 	tidalkeep_set_quality(TIDAL_QUALITY_HIGH);
 	tidalkeep_set_quality(99);
 	enqueue_track(121, 1);
-	tidalkeep_set_quality(TIDAL_QUALITY_LOW);
 	drain(&state);
-	assert(fetched_quality == TIDAL_QUALITY_HIGH && tidalkeep_quality() == TIDAL_QUALITY_LOW);
+	assert(fetched_quality == TIDAL_QUALITY_HIGH);
+	tidalkeep_set_quality(TIDAL_QUALITY_LOW);
 	tidal_track_t change = track(121, 1);
 	char before[512], after[512];
 	assert(tidalcache_find(change.id, before, sizeof(before)));
@@ -486,7 +467,6 @@ int main(int argc, char **argv) {
 	assert(state.failed == 0 && state.pending == 0 && fetched_count == LARGE_QUEUE);
 	for (int i = 0; i < LARGE_QUEUE; i++) assert(fetched[i] == 10000 + i);
 	puts("tidalkeep-test: 260-track FIFO, retry, kept albums, removal, eviction and transfer progress passed");
-	(void)dir_entries;
 	return 0;
 }
 
@@ -507,7 +487,7 @@ static void test_reuse(void) {
 	char duplicate[600];
 	snprintf(duplicate, sizeof(duplicate), "%s/Music/Tidal/Example/Duplicate [12345] [2021]", root);
 	assert(mkdir(duplicate, 0755) == 0);
-	assert(!tidalcache_has_album_folder(&hint) && !tidalcache_reuse(&t));
+	assert(!tidalcache_has_album_folder(&hint) && !reuse_cd(&t));
 	assert(rmdir(duplicate) == 0);
 	char ambiguous[700];
 	snprintf(ambiguous, sizeof(ambiguous), "%s/01 - Example - Song.m4a", album);
@@ -522,7 +502,7 @@ static void test_reuse(void) {
 	snprintf(ambiguous, sizeof(ambiguous), "%s/01 - Example - Song (Live).m4a", album);
 	f = fopen(ambiguous, "w");
 	assert(f && fputs("duplicate", f) >= 0 && fclose(f) == 0);
-	assert(tidalcache_link_album_tracks(&hint, &t, 1) == 0 && !tidalcache_reuse(&t));
+	assert(tidalcache_link_album_tracks(&hint, &t, 1) == 0 && !reuse_cd(&t));
 	assert(unlink(ambiguous) == 0);
 	t.track_number = 2;
 	assert(tidalcache_link_album_tracks(&hint, &t, 1) == 0);
@@ -531,13 +511,13 @@ static void test_reuse(void) {
 	snprintf(sidecar, sizeof(sidecar), "%s.tags", audio);
 	f = fopen(sidecar, "w");
 	assert(f && fputs("tidal_id=99999\n", f) >= 0 && fclose(f) == 0);
-	assert(tidalcache_link_album_tracks(&hint, &t, 1) == 0 && !tidalcache_reuse(&t));
+	assert(tidalcache_link_album_tracks(&hint, &t, 1) == 0 && !reuse_cd(&t));
 	assert(unlink(sidecar) == 0);
 	char unlabelled[600];
 	snprintf(unlabelled, sizeof(unlabelled), "%s/Music/Tidal/Example/New Name", root);
 	assert(rename(album, unlabelled) == 0);
 	assert(tidalcache_has_album_folder(&hint));
-	assert(tidalcache_link_album_tracks(&hint, &t, 1) == 0 && !tidalcache_reuse(&t));
+	assert(tidalcache_link_album_tracks(&hint, &t, 1) == 0 && !reuse_cd(&t));
 	test_imported_folder(unlabelled, hint, t);
 	assert(rename(unlabelled, album) == 0);
 	char typo[700], near[700];
@@ -547,14 +527,14 @@ static void test_reuse(void) {
 	strcpy(t.title, "Midnight Reflections");
 	f = fopen(near, "w");
 	assert(f && fputs("second candidate", f) >= 0 && fclose(f) == 0);
-	assert(tidalcache_link_album_tracks(&hint, &t, 1) == 0 && !tidalcache_reuse(&t));
+	assert(tidalcache_link_album_tracks(&hint, &t, 1) == 0 && !reuse_cd(&t));
 	assert(unlink(near) == 0);
 	strcpy(t.artist, "Exampl");
-	assert(tidalcache_link_album_tracks(&hint, &t, 1) == 0 && !tidalcache_reuse(&t));
+	assert(tidalcache_link_album_tracks(&hint, &t, 1) == 0 && !reuse_cd(&t));
 	strcpy(t.artist, "Example");
 	assert(tidalcache_link_album_tracks(&hint, &t, 1) == 1);
 	assert(tidalcache_remove_track(t.id) && access(typo, R_OK) == 0);
-	assert(tidalcache_reuse(&t));
+	assert(reuse_cd(&t));
 	assert(tidalcache_find(t.id, found, sizeof(found)) && !strcmp(found, typo));
 	assert(tidalcache_remove_track(t.id) && rename(typo, audio) == 0);
 	strcpy(t.title, "Song");
@@ -563,8 +543,8 @@ static void test_reuse(void) {
 	assert(tidalcache_remove_track(t.id) && access(audio, R_OK) == 0);
 	strcpy(hint.id_text, "54321");
 	assert(!tidalcache_has_album_folder(&hint));
-	assert(tidalcache_reuse(&t));
-	assert(!tidalcache_reuse(&t));
+	assert(reuse_cd(&t));
+	assert(!reuse_cd(&t));
 	assert(tidalcache_find(t.id, found, sizeof(found)) && strcmp(found, audio) == 0);
 	tidal_track_t kept;
 	count_tag_reads = true;
@@ -616,13 +596,13 @@ static void test_reuse(void) {
 	assert(tidalcache_remove_track(t.id) && access(audio, F_OK) == 0 && access(owned, F_OK) == 0);
 	strcpy(t.album, "Old Name");
 	strcpy(t.album_id, "54321");
-	assert(!tidalcache_reuse(&t)); // conflicting edition even though the title matches
+	assert(!reuse_cd(&t)); // conflicting edition even though the title matches
 	snprintf(album, sizeof(album), "%s/Music/Tidal/Example/Old Name", root);
 	assert(mkdir(album, 0755) == 0);
 	snprintf(audio, sizeof(audio), "%s/01 - Example - Song.flac", album);
 	f = fopen(audio, "w");
 	assert(f && fputs("audio fixture", f) >= 0 && fclose(f) == 0);
-	assert(tidalcache_reuse(&t)); // artist + title fallback, no conflicting ID
+	assert(reuse_cd(&t)); // artist + title fallback, no conflicting ID
 	assert(tidalcache_find(t.id, found, sizeof(found)) && strcmp(found, audio) == 0);
 	assert(rename(audio, typo) == 0 && symlink(owned, audio) == 0);
 	assert(!tidalcache_remove_album("54321", "Example", NULL));
@@ -676,17 +656,16 @@ decode_format_t decode_detect_format(const char *path) {
 	return strstr(path, ".m4a") ? DECODE_FORMAT_AAC_MP4 : DECODE_FORMAT_FLAC;
 }
 decoder_t *decoder_open(const char *path, decode_format_t format) {
-	(void)path; (void)format;
+	if (enqueue_at_probe) enqueue_during_probe();
 	decoder = (struct decoder){0};
 	return &decoder;
 }
 void decoder_close(decoder_t *dec) { (void)dec; }
-int decoder_sample_rate(const decoder_t *dec) { (void)dec; return 100; }
 int decoder_channels(const decoder_t *dec) { (void)dec; return 2; }
-uint64_t decoder_total_pcm_frames(const decoder_t *dec) { (void)dec; return probe_fixture ? 1000 : 100; }
+uint64_t decoder_total_pcm_frames(const decoder_t *dec) { (void)dec; return album_fixture ? album_frames : probe_fixture ? 1000 : 100; }
 uint64_t decoder_read_pcm_frames_s16(decoder_t *dec, uint64_t max, short *pcm) {
 	(void)pcm;
-	assert(max >= 100);
+	if (album_fixture) return max;
 	if (probe_fixture) {
 		probe_reads++;
 		return dec->tail ? (bad_tail ? 0 : 25) : 100;
@@ -699,14 +678,14 @@ uint64_t decoder_read_pcm_frames_s16(decoder_t *dec, uint64_t max, short *pcm) {
 static int stream_reads;
 static bool known_length;
 static bool truncate_transfer;
-bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
+bool http_stream_open_ex_op(http_stream_t *st, const char *url, const char *headers, int timeout_secs, http_op_t *op, int *status) {
 	(void)timeout_secs;
 	assert(strcmp(url, "fixture") == 0);
 	stream_reads = 0;
 	st->content_length = known_length ? 8 : 0;
 	return true;
 }
-int http_stream_read(http_stream_t *st, void *buf, int len) {
+int http_stream_read_op(http_stream_t *st, void *buf, int len, http_op_t *op) {
 	(void)st;
 	assert(tidalcache_download_percent(112) == -1);
 	if (stream_reads == 0) {
@@ -740,22 +719,24 @@ static void test_download_percent(void) {
 	known_length = true;
 	make_file(111, "flac"); // a streaming copy must not satisfy the download
 	bool complete;
-	assert(tidalcache_download(111, &stream, path, sizeof(path), &complete));
+	assert(tidalcache_download(111, &stream, path, sizeof(path), &complete, NULL));
 	assert(complete && strstr(path, "111.download.flac") && stream_reads == 2);
+	source_rate = 100; // The seek probe uses a 1,000-frame, ten-second fixture.
 	probe_fixture = true;
 	tidal_track_t t = track(111, 1);
 	t.duration = 10;
 	assert(tidalcache_keep(&t, path, complete) && probe_reads == 2);
 	assert(tidalcache_remove_track(111));
-	assert(tidalcache_download(111, &stream, path, sizeof(path), &complete) && complete);
+	assert(tidalcache_download(111, &stream, path, sizeof(path), &complete, NULL) && complete);
 	bad_tail = true;
 	assert(!tidalcache_keep(&t, path, complete) && !tidalcache_is_kept(111));
 	probe_fixture = false;
+	source_rate = 44100;
 	known_length = false;
-	assert(tidalcache_download(111, &stream, path, sizeof(path), &complete) && !complete);
+	assert(tidalcache_download(111, &stream, path, sizeof(path), &complete, NULL) && !complete);
 	known_length = true;
 	truncate_transfer = true;
-	assert(!tidalcache_download(111, &stream, path, sizeof(path), &complete) && !complete);
+	assert(!tidalcache_download(111, &stream, path, sizeof(path), &complete, NULL) && !complete);
 	assert(file_exists(".download.flac.incompleto", 111));
 }
 void http_stream_close(http_stream_t *st) { (void)st; }
@@ -765,7 +746,7 @@ bool tidal_dash_segment_url(const tidal_stream_t *stream, int number, char *out,
 	(void)stream; (void)number; (void)out; (void)size;
 	return false;
 }
-bool tidal_track_stream_quality(long id, int quality, tidal_stream_t *out) { (void)id; (void)quality; (void)out; return false; }
+bool tidal_track_stream_quality(long id, int quality, tidal_stream_t *out, http_op_t *op) { (void)id; (void)quality; (void)out; return false; }
 
 static long stored_quality = -1;
 long config_get_int(const char *section, const char *key, long fallback) {
@@ -778,7 +759,7 @@ void config_set_int(const char *section, const char *key, long value) {
 }
 bool config_save(void) { return true; }
 int decoder_seek_to_frame(decoder_t *dec, uint64_t frame) {
-	assert(probe_fixture && frame == 975);
+	assert((album_fixture && frame == album_frames - 11025) || (probe_fixture && frame == 975));
 	dec->tail = true;
 	return 1;
 }

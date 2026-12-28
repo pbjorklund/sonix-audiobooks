@@ -5,7 +5,7 @@ WORK=$(mktemp -d "$ROOT/build/abs-podcast-smoke.XXXXXX")
 RUN="$WORK/run"
 CARD="$WORK/card"
 DB="$CARD/.local/audiobooks.db"
-MOCK= X= PLAYER= WINDOW=
+MOCK='' X='' PLAYER='' WINDOW=''
 cleanup() {
     for p in "$PLAYER" "$MOCK" "$X"; do
         if [[ -n $p ]]; then kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; fi
@@ -15,11 +15,20 @@ cleanup() {
 trap cleanup EXIT
 fail() { printf 'Podcast smoke: %s\n' "$*" >&2; exit 1; }
 wait_for() {
-    local label=$1; shift
-    for ((i=0; i<150; i++)); do if "$@"; then return 0; fi; sleep .1; done
+    local label=$1 i attempts=${POLL_ATTEMPTS:-150}; shift
+    for ((i=0; i<attempts; i++)); do if "$@"; then return 0; fi; sleep .1; done
     fail "timed out: $label"
 }
 request() { grep -qF "$1" "$WORK/progress.requests"; }
+both_saved() { [[ $(find "$CARD/Podcast/ABS" -name .abs-episode | wc -l) == 2 ]]; }
+episode_complete() {
+    [[ $(sqlite3 -cmd '.timeout 500' "$DB" "SELECT finished FROM ABS_EPISODE_PROGRESS WHERE episode='pod41-ep-001'") == 1 ]]
+}
+episode_job_done() {
+    [[ $(sqlite3 -cmd '.timeout 500' "$CARD/.local/audiobookshelf-downloads.db" "SELECT state FROM DOWNLOAD_JOB WHERE episode_id='pod41-ep-001'") == DONE ]]
+}
+checkpoint_pending() { [[ $(sqlite3 -cmd '.timeout 500' "$DB" 'select dirty from ABS_EPISODE_PROGRESS') == 1 ]]; }
+download_gone() { ! downloaded; }
 click() { xdotool mousemove --window "$WINDOW" "$1" "$2" click 1; sleep "${3:-.75}"; }
 shot() { scrot -o "$WORK/$1.png"; }
 grep_label() { tesseract "$WORK/$1.png" stdout 2>/dev/null | grep -F "$2" >/dev/null; }
@@ -57,6 +66,7 @@ if [[ $FORMAT == m4a && ${SONIX_PODCAST_SMOKE_FASTSTART:-0} == 1 ]]; then mux=(-
 ffmpeg -nostdin -loglevel error -f lavfi -i 'sine=frequency=440:duration=36' -c:a "$codec" -b:a 128k "${mux[@]}" "$MEDIA"
 if [[ ${SONIX_PODCAST_SMOKE_NEXT:-0} == 1 || ${SONIX_PODCAST_SMOKE_SHOW_REFRESH:-0} == 1 ]]; then touch "$WORK/media/two-podcast-episodes"; fi
 if [[ ${SONIX_PODCAST_SMOKE_NEXT:-0} == large ]]; then touch "$WORK/media/large-podcast-show"; fi
+if [[ ${SONIX_PODCAST_SMOKE_LATEST:-0} == 1 ]]; then touch "$WORK/media/latest-archive"; fi
 if [[ ${SONIX_PODCAST_SMOKE_SHOW_FILTERS:-0} == 1 ]]; then touch "$WORK/media/show-progress-fixture"; fi
 if [[ ${SONIX_PODCAST_SMOKE_NO_DATE:-0} == 1 ]]; then touch "$WORK/media/podcast-no-date"; fi
 if [[ ${SONIX_PODCAST_SMOKE_DETAIL_QUEUE:-0} != 0 ]]; then touch "$WORK/media/hold-podcast-download"; fi
@@ -115,7 +125,8 @@ fi
 Xvfb -nolisten unix -listen tcp -ac -displayfd 3 -screen 0 600x900x24 >"$WORK/x.log" 2>&1 3>"$WORK/display" &
 X=$!
 wait_for Xvfb test -s "$WORK/display"
-export DISPLAY="localhost:$(<"$WORK/display")" SDL_VIDEODRIVER=x11 SONIX_TEST_OFFLINE_FLAG="$WORK/nav-wifi-off"
+DISPLAY="localhost:$(<"$WORK/display")"
+export DISPLAY SDL_VIDEODRIVER=x11 SONIX_TEST_OFFLINE_FLAG="$WORK/nav-wifi-off"
 start_player() {
     local name=$1
     (
@@ -125,8 +136,7 @@ start_player() {
             ./sonix_player_host >"$WORK/$name.stdout" 2>&1
     ) &
     PLAYER=$!
-    wait_for 'simulator log' test -s "$WORK/$name.log"
-    wait_for 'simulator event loop' grep -q 'Entering main event loop' "$WORK/$name.log"
+    wait_for 'simulator event loop' grep -qs 'Entering main event loop' "$WORK/$name.log"
     for ((i=0; i<120; i++)); do
         WINDOW=$(xdotool search --onlyvisible --pid "$PLAYER" 2>/dev/null | tail -n 1 || true)
         if [[ -n $WINDOW ]]; then sleep .8; return; fi
@@ -239,7 +249,6 @@ if [[ ${SONIX_PODCAST_SMOKE_NEXT:-0} == 1 || ${SONIX_PODCAST_SMOKE_NEXT:-0} == l
     [[ $(( $(date +%s%3N) - play_started )) -lt 8000 ]] || fail 'Play next took over eight seconds on loopback'
     wait_for 'played episode download' request 'GET /api/items/pod-41/file/258638762231958/download '
     wait_for 'same-episode local handoff' grep -q 'continued Audiobookshelf episode from verified local audio' "$WORK/first.log"
-    both_saved() { [[ $(find "$CARD/Podcast/ABS" -name .abs-episode | wc -l) == 2 ]]; }
     wait_for 'both episodes downloaded' both_saved
     [[ $(grep -c 'play requested' "$WORK/first.log") == 1 ]] || fail 'prefetch started playback'
     click 43 56 1
@@ -288,7 +297,7 @@ fi
 click 43 88
 click 250 307 1.2
 wait_for latest request 'GET /api/libraries/lib-pod-2/recent-episodes?'
-# shellcheck source=tools/audiobookshelf-nav-cache-check.sh
+if [[ ${SONIX_PODCAST_SMOKE_LATEST:-0} == 1 ]]; then source "$ROOT/tools/audiobookshelf-latest-check.sh"; exit 0; fi
 if [[ ${SONIX_PODCAST_SMOKE_NAV_CACHE:-0} == 1 ]]; then source "$ROOT/tools/audiobookshelf-nav-cache-check.sh"; exit 0; fi
 # shellcheck source=tools/audiobookshelf-podcast-refresh-check.sh
 if [[ ${SONIX_PODCAST_SMOKE_FILTERS:-0} == 1 || ${SONIX_PODCAST_SMOKE_FINISH:-0} == local || ${SONIX_PODCAST_SMOKE_FINISH:-0} == mark ]]; then source "$ROOT/tools/audiobookshelf-podcast-refresh-check.sh"; exit 0; fi
@@ -337,20 +346,16 @@ if [[ ${SONIX_PODCAST_SMOKE_DETAIL_QUEUE:-0} != 0 ]]; then
         wait_for "download reached $bytes bytes" test -f "$WORK/media/download-reached-$bytes"
         sleep 1
         shot "detail-downloading-$bytes"
-        grep_label "detail-downloading-$bytes" Downloading && grep_label "detail-downloading-$bytes" "$percent%" ||
+        { grep_label "detail-downloading-$bytes" Downloading && grep_label "detail-downloading-$bytes" "$percent%"; } ||
             fail "detail did not show $percent% at $bytes bytes"
         rm "$WORK/media/hold-download-at-$bytes"
     }
     check_download_progress 131072
     check_download_progress 393216
-    episode_done() {
-        [[ $(sqlite3 -cmd '.timeout 500' "$CARD/.local/audiobookshelf-downloads.db" \
-            "SELECT state FROM DOWNLOAD_JOB WHERE episode_id='pod41-ep-001'") == DONE ]]
-    }
-    wait_for 'second episode verified on card' episode_done
+    wait_for 'second episode verified on card' episode_job_done
     sleep 1
     shot detail-downloaded
-    grep_label detail-downloaded Downloaded && grep_label detail-downloaded 'Play local copy' ||
+    { grep_label detail-downloaded Downloaded && grep_label detail-downloaded 'Play local copy'; } ||
         fail 'detail did not show the verified local copy'
     if grep -q 'play requested' "$WORK/first.log"; then fail 'download started playback'; fi
     printf 'Podcast details showed Queued, Downloading and Downloaded without starting playback.\n'
@@ -411,9 +416,6 @@ if [[ ${SONIX_PODCAST_SMOKE_FINISH:-0} == 1 ]]; then
         sleep .08
     done
     xdotool mouseup 1
-    episode_complete() {
-        [[ $(sqlite3 -cmd '.timeout 500' "$DB" "SELECT finished FROM ABS_EPISODE_PROGRESS WHERE episode='pod41-ep-001'") == 1 ]]
-    }
     wait_for 'natural episode completion' episode_complete
     latest_requests=$(grep -c '/recent-episodes?' "$WORK/progress.requests")
     click 43 56
@@ -512,7 +514,7 @@ if [[ ${SONIX_PODCAST_SMOKE_SYNC:-0} == 1 ]]; then
     history_acked() {
         [[ $(sqlite3 -cmd '.timeout 500' "$DB" "select count(*) from ABS_HISTORY where id='$(<"$WORK/progress.session-reply-lost")'") == 0 ]]
     }
-    wait_for 'original session acknowledged after retry' history_acked
+    POLL_ATTEMPTS=250 wait_for 'original session acknowledged after the 15-second retry and server reply' history_acked
     python3 - "$WORK" <<'PY'
 import json, sys
 from pathlib import Path
@@ -530,18 +532,13 @@ if [[ ${SONIX_PODCAST_SMOKE_ART:-0} == 1 ]]; then assert_show_art streamed; fi
 click 43 56 1
 shot return-detail
 play_requests_before_download=$(grep -c 'play requested' "$WORK/first.log")
-if [[ ${SONIX_PODCAST_SMOKE_ART:-0} == 1 ]]; then
-    click 250 630 1.1
-else
-    click 250 489 1.1
-fi
+download_y=489
+if [[ ${SONIX_PODCAST_SMOKE_ART:-0} == 1 ]]; then download_y=630; fi
+click 250 "$download_y" 1.1
 shot download-action
 wait_for 'permission-checked download' request 'GET /api/items/pod-41/file/258638762231958/download '
 downloaded() { [[ -n $(find "$CARD/Podcast/ABS" -name .abs-episode -print -quit 2>/dev/null) ]]; }
 wait_for 'published local episode' downloaded
-episode_job_done() {
-    [[ $(sqlite3 -cmd '.timeout 500' "$CARD/.local/audiobookshelf-downloads.db" "SELECT state FROM DOWNLOAD_JOB WHERE episode_id='pod41-ep-001'") == DONE ]]
-}
 wait_for 'completed episode job' episode_job_done
 sleep .6
 [[ $(grep -c 'play requested' "$WORK/first.log") == "$play_requests_before_download" ]] ||
@@ -622,11 +619,9 @@ if [[ ${SONIX_PODCAST_SMOKE_SYNC:-0} == 1 ]]; then
 fi
 click 250 243 1.2
 shot offline-detail
-if [[ ${SONIX_PODCAST_SMOKE_ART:-0} == 1 ]]; then
-    click 250 525 1.2
-else
-    click 250 385 1.2
-fi
+play_y=385
+if [[ ${SONIX_PODCAST_SMOKE_ART:-0} == 1 ]]; then play_y=525; fi
+click 250 "$play_y" 1.2
 wait_for 'offline playback from saved position' grep -Eq 'play requested .*Podcast/ABS/.* from [1-9][0-9]*\.[0-9]+ s' "$WORK/offline.log"
 wait_for 'offline decoder' grep -q 'PCM open' "$WORK/offline.log"
 if [[ ${SONIX_PODCAST_SMOKE_SLEEP:-0} == 1 ]]; then
@@ -641,11 +636,14 @@ if [[ ${SONIX_PODCAST_SMOKE_SPEED:-0} == 1 ]]; then
 fi
 if [[ ${SONIX_PODCAST_SMOKE_ART:-0} == 1 ]]; then assert_show_art offline-playing; fi
 if [[ ${SONIX_PODCAST_SMOKE_SYNC:-0} == 1 ]]; then
-    wait_for 'offline checkpoint pending' bash -c '[[ $(sqlite3 -cmd ".timeout 500" "$1" "select dirty from ABS_EPISODE_PROGRESS") == 1 ]]' _ "$DB"
+    wait_for 'offline checkpoint pending' checkpoint_pending
     position=$(sqlite3 "$DB" 'select seconds from ABS_EPISODE_PROGRESS')
     kill "$PLAYER"; wait "$PLAYER" || true; PLAYER=
+    touch "$WORK/nav-wifi-off"
     rm "$WORK/progress.offline"
     start_player reconnect
+    checkpoint_pending || fail 'lost pending episode during offline boot'
+    rm "$WORK/nav-wifi-off" # The address arrived after the radio notification.
     expect_remote() {
         PORT="$PORT" TOKEN="$TOKEN" POSITION="$1" FINISHED="$2" python3 - <<'PY'
 import json, os, time
@@ -670,8 +668,6 @@ PY
     click 250 282 1.2
     click 250 243 1.2
     shot reconnect-detail
-    art_offset=0
-    if [[ ${SONIX_PODCAST_SMOKE_ART:-0} == 1 ]]; then art_offset=140; fi
     PORT="$PORT" TOKEN="$TOKEN" python3 - <<'PY'
 import os
 from urllib.request import Request, urlopen
@@ -681,7 +677,7 @@ req = Request(url, method='PATCH', data=b'{"currentTime":12,"duration":36,"isFin
 with urlopen(req, timeout=3) as response:
     assert response.status in (200, 204)
 PY
-    click 250 "$((385 + art_offset))" 1.2
+    click 250 "$play_y" 1.2
     wait_for 'local Play uses the newer server checkpoint' grep -Eq 'play requested .*Podcast/ABS/.* from 12\.0 s' "$WORK/reconnect.log"
     click 240 732 .6
     checkpoint_before_removal=$(sqlite3 -cmd '.timeout 500' "$DB" 'select seconds from ABS_EPISODE_PROGRESS')
@@ -691,8 +687,7 @@ PY
     local_media=$(find "$CARD/Podcast/ABS" -type f -name "*.$FORMAT" -print -quit)
     [[ -n $local_media && -s $local_media ]] || fail 'expected the published episode before removal'
     kill "$PLAYER"; wait "$PLAYER" || true; PLAYER=
-    # Test offline cleanup from the saved checkpoint, with no active player
-    # or server reconciliation to change the fixture during the test.
+    # Isolate removal from playback and server reconciliation.
     kill "$MOCK"; wait "$MOCK" || true; MOCK=
     sqlite3 "$DB" 'UPDATE ABS_EPISODE_PROGRESS SET finished=1'
     progress_before_removal=$(sqlite3 "$DB" 'select seconds, finished from ABS_EPISODE_PROGRESS')
@@ -713,7 +708,7 @@ PY
     wait_for 'bulk removal confirmation' grep -q 'CONFIRMDUMP ok ' "$WORK/removal.log"
     read -r confirm_x confirm_y < <(awk '/CONFIRMDUMP ok / {split($(NF-1),x,"="); split($NF,y,"="); print x[2],y[2]; exit}' "$WORK/removal.log")
     click "$confirm_x" "$confirm_y" 1
-    wait_for 'download unpublished' bash -c '! find "$1" -type f -name .abs-episode | grep -q .' _ "$CARD/Podcast/ABS"
+    wait_for 'download unpublished' download_gone
     wait_for 'episode audio removed' test ! -e "$local_media"
     shot removal-empty
     tesseract "$WORK/removal-empty.png" stdout 2>/dev/null | grep -iF 'No results' >/dev/null ||

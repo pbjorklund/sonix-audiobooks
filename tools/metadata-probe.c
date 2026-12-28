@@ -21,6 +21,11 @@ int main(int argc, char **argv) {
 		snprintf(m.album_artist, sizeof(m.album_artist), "%s", aliases[i]);
 		assert(strcmp(metadata_shown_artist(&m), "Performer") == 0);
 	}
+	if (argc == 3 && !strcmp(argv[1], "--tidal-id")) {
+		metadata_read(argv[2], &m);
+		printf("%ld\n", m.tidal_track_id);
+		return 0;
+	}
 	if (argc != 2) return 2;
 	char *description = metadata_read_with_description(argv[1], &m);
 	printf("%d\n%s\n%s\n%s\n%s\n%s\n%s\n", m.compilation, metadata_shown_artist(&m),

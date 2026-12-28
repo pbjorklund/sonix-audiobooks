@@ -10,7 +10,7 @@ trap 'rm -rf "$work"' EXIT
 # stubs defined at the bottom of the test file itself.
 gcc -Wall -Wextra -Werror -Wno-unused-parameter -DHOST_BUILD=1 \
 	-I"$player" "$root/tools/tidalkeep-test.c" \
-	"$player/src/system/streaming/tidalkeep.c" \
+	"$player/src/system/streaming/tidalkeep.c" "$player/src/system/streaming/tidal_import.c" \
 	"$player/src/system/streaming/tidalcache.c" "$player/src/system/streaming/tidal_kept_rows.c" \
 	"$player/src/system/streaming/streamturn.c" \
 	"$player/src/system/decode/growfile.c" \
