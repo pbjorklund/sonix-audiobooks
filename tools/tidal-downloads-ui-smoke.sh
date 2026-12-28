@@ -119,8 +119,8 @@ if [[ ${1:-} == home ]]; then
     shot local-audiobooks
     assert_label local-audiobooks Scan
     click 43 88
-    xdotool mousemove --window "$WINDOW" 240 630 mousedown 1
-    for y in 580 520 460 400 340 280; do
+    xdotool mousemove --window "$WINDOW" 240 708 mousedown 1
+    for y in 650 590 530 470 410 350 290 230 170 145; do # Reach row five without relying on momentum.
         xdotool mousemove --window "$WINDOW" 240 "$y"
         sleep .08
     done
