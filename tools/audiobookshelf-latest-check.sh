@@ -21,10 +21,15 @@ latest_confirm() {
     shot latest-confirm
     grep_label latest-confirm '50 newest' || fail 'Latest confirmation did not explain the 50-episode limit'
     read -r x y < <(awk '/CONFIRMDUMP ok / {split($(NF-1),x,"="); split($NF,y,"="); print x[2],y[2]; exit}' "$WORK/first.log")
-    click "$x" "$y" 1
+    click "$x" "$y" .2
+}
+latest_notice() {
+    shot "$1"
+    grep_label "$1" "$2"
 }
 latest_saved() {
-    [[ $(find "$CARD/Podcast/ABS" -name .abs-episode | wc -l) == 50 ]]
+    [[ $(find "$CARD/Podcast/ABS" -name .abs-episode | wc -l) == 50 ]] &&
+        [[ $(sqlite3 -readonly -cmd '.timeout 500' "$queue_db" "SELECT count(*) FROM DOWNLOAD_JOB WHERE state='DONE'") == 50 ]]
 }
 latest_repeated() {
     [[ $(grep -cF 'recent-episodes?limit=10&page=4 ' "$WORK/progress.requests") == 3 ]]
@@ -37,11 +42,14 @@ latest_bottom 3 latest-final-end
 grep_label latest-final-end 'Previous page' || fail 'Latest lost the way back to page one'
 if grep_label latest-final-end 'Next page'; then fail 'Latest offered a third page'; fi
 latest_confirm
+# On a fast card the enqueue notice can still cover the menu after all 50
+# files are saved. Dismiss it on the inert title before opening the menu again.
+wait_for '50 episodes queued' latest_notice latest-queued 'Episodes queued: 50'
+click 240 88 .2
 wait_for '50 downloaded episodes' latest_saved
 latest_confirm
 wait_for 'repeat Latest request' latest_repeated
-shot latest-repeat
-grep_label latest-repeat 'No new episodes' || fail 'repeating Latest did not report an empty batch'
+wait_for 'no new episodes after repeat' latest_notice latest-repeat 'No new episodes'
 python3 - "$queue_db" "$WORK/progress.requests" <<'PY'
 import sqlite3, sys
 from pathlib import Path
