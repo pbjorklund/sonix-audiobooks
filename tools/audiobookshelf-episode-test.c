@@ -25,6 +25,8 @@ bool abs_download_card_path(const char *relative, char *out, size_t cap) {
 bool abs_download_sync_blocked(const char *destination) { (void)destination; download_checks++; return download_blocked; }
 unsigned audiobookdb_history_generation(void) { return card_generation; }
 void audiobookshelf_episode_progress_wake(void) {}
+// These fixtures represent manual downloads, not jobs owned by a Latest rule.
+bool abs_auto_remove_played(const abs_episode_manifest_t *id, unsigned card) { (void)id; (void)card; return false; }
 bool audiobookdb_episode_save(unsigned generation, const abs_episode_checkpoint_t *value) {
 	return generation == card_generation && abs_episode_progress_save(progress_db, value);
 }

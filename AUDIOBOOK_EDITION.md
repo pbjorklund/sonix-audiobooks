@@ -93,6 +93,10 @@ If the card runs low on space, TIDAL pauses. Free up space and tap **Resume
 TIDAL**. The queue lives in memory, so after restarting the R1 you need to
 queue the albums again. Completed downloads stay on the card.
 
+**Remove from Saved for later** removes only the bookmark. If the album is
+also in **Favourite albums**, it stays there. Downloads and links on the SD
+card stay intact even if Sonix can't reach your favourites.
+
 **Remove download** on a linked track removes the link, not your original.
 **Delete album files** also deletes linked audio under **Music/Tidal**.
 For files elsewhere in **Music**, it removes only the links.

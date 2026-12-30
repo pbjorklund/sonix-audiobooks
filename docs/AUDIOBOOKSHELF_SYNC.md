@@ -73,13 +73,19 @@ The indicator is hidden for music. Its label reads a small in-memory snapshot; i
 
 Open **Streaming → Audiobookshelf → Podcasts**, then choose a podcast library. **Shows** lists the library's shows and lets you search by show name. **Latest episodes → To hear** shows the 50 newest unfinished episodes across all shows in that library. Open an episode to play it, queue a download, or mark it heard or unheard.
 
+By default, Sonix saves the **five newest unfinished episodes** across all shows in the library. Under **Podcast settings → Auto-download latest**, choose **Off**, **1**, **3**, **5**, **10**, **20** or **50**. Sonix remembers your choice for this account, library and card. Updating Sonix keeps your previous choice, including **Off**.
+
+Sonix checks for new episodes when you browse or refresh the library, when Wi-Fi reconnects and about every 15 minutes while online. **Play next → Oldest** changes playback order only. Automatic downloads still start with the newest episode. Saved episodes count toward the limit. Once the new set is ready, Sonix can remove older automatic copies that you haven't started. Choosing **Off** stops automatic transfers without deleting saved copies.
+
 In **Latest episodes**, choose **⋮ → Download unfinished episodes** to queue from those 50, even from the second page. Sonix skips episodes already saved or queued without adding older ones in their place. To download every unfinished episode of one show, open it under **Shows** and use the same action. Neither action removes existing downloads or cancels earlier requests.
 
 Play uses the SD copy when one is available. Otherwise it reads the episode from Audiobookshelf over Wi-Fi. MP3 can start while the file arrives; a container that needs metadata at the end may take longer to prepare. This uses the Audiobookshelf profile, not a Podcast Index key. Server transcoding and subscription management are not supported.
 
 Open **Downloaded episodes** at the Audiobookshelf root to play without Wi-Fi, including after a reboot. The **Downloads** row opens the queue; clearing queue history does not delete completed audio.
 
-Finishing an episode on the R1 or another device takes it out of **To hear** but keeps the download. To skip a downloaded episode, choose **⋮ → Mark as heard**. Use **Mark as not heard** to put it back in **To hear**.
+**Remove played episodes** is **On** by default. When you finish an episode, mark it as heard or sync a finish from another device, Sonix removes the automatic copy once it's no longer in use. It keeps manual downloads and listening progress. Turn this setting off to keep played copies even when new episodes arrive.
+
+To skip an episode, choose **⋮ → Mark as heard**. Use **Mark as not heard** to put it back in **To hear**.
 
 Choose **⋮ → Delete download** and confirm to delete just the device copy. This keeps your place and the episode on Audiobookshelf. If someone deletes the episode from the server, Sonix can still remove its local copy on a later refresh.
 

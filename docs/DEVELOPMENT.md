@@ -69,6 +69,7 @@ The target build includes an ABI check that rejects glibc symbols newer than the
 | TIDAL | `tools/tidalkeep-test.sh` (includes saved albums and all R1 language files) |
 | Download queue | `tools/tidal-downloads-ui-smoke.sh transfers`, `tools/tidal-downloads-ui-smoke.sh queue-all`, `tools/tidal-downloads-ui-smoke.sh native`, `bash tools/audiobookshelf-queue-test.sh`, `tools/audiobookshelf-queueui-smoke.sh` |
 | Audiobookshelf podcasts | `tools/audiobookshelf-episode-test.sh`, `tools/audiobookshelf-browse-test.sh`, `bash tools/audiobookshelf-bulk-test.sh`, `SONIX_PODCAST_SMOKE_LATEST=1 tools/audiobookshelf-podcast-smoke.sh`, `SONIX_PODCAST_SMOKE_SYNC=1 tools/audiobookshelf-podcast-smoke.sh`; repeat the sync check with `SONIX_PODCAST_SMOKE_FORMAT=m4a` for AAC |
+| Podcast settings | Run `SONIX_PODCAST_SMOKE_AUTO=1 tools/audiobookshelf-podcast-smoke.sh` for rotation and playback order. Repeat with `played` for the default five and Mark as heard, `finish` for local completion and `remote` for a finish synced from another device. |
 | Covers and details | `tools/audiobookshelf-detail-test.sh` and the Audiobookshelf host smoke above |
 | OTA tooling | `python3 tools/pack-r1-test.py` and a package/readback run on the known base |
 

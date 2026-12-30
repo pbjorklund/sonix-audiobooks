@@ -4,6 +4,7 @@
 #include "abs_sync.h"
 #include "abs_show_reader.h"
 #include "abs_episode_playback.h"
+#include "abs_episode_auto.h"
 #include "abs_cover.h"
 #include <fcntl.h>
 
@@ -1259,9 +1260,8 @@ static void *progress_worker(void *unused) {
 		// pending by construction, and audiobookdb_abs_import() refuses to
 		// import while a write is outstanding.
 		if (reconnect) audiobookdb_abs_reconnect();
-		for (int i = 0; i < ABS_PROFILE_MAX; i++) {
+		for (int i = 0; i < ABS_PROFILE_MAX; i++)
 			if (forced[i].book[0]) audiobookdb_abs_retry(forced[i].book);
-		}
 		progress_refresh_status();
 		// Never contact a server while the interface is down.
 		if (!online || !sync_credentials_available()) continue;
@@ -1331,6 +1331,7 @@ static void *progress_worker(void *unused) {
 		}
 		for (int i = 0; i < pass_count && progress_online(); i++) {
 			episode_progress_pass(&passes[i], reconnect);
+			if (progress_online()) abs_auto_poll(&passes[i], reconnect);
 			for (int n = 0; n < 2 && history_upload(&passes[i], NULL); n++) {}
 		}
 		// Token bytes live here between requests; nothing retains them.
@@ -1770,19 +1771,17 @@ int audiobookshelf_latest_episodes(const abs_auth_snapshot_t *auth, const char *
 			char *body = NULL;
 			json_doc_t doc;
 			if (!podcast_fetch_json(auth, path, &body, &doc, op)) {
-				oversized = body && http_last_truncated();
-				free(body);
+				oversized = body && http_last_truncated(); free(body);
 				if (oversized) break;
 				return -1;
 			}
 			int array = json_get(&doc, json_root(&doc), "episodes"), count = json_len(&doc, array);
 			if (array < 0 || doc.toks[array].type != JSON_ARRAY || count > limit) {
-				json_free(&doc); free(body);
-				set_error("Audiobookshelf returned an invalid episode list.");
+				json_free(&doc); free(body); set_error("Audiobookshelf returned an invalid episode list.");
 				return -1;
 			}
 			for (int i = 0; i < count && start + i < end; i++)
-				if (read_episode_row(&doc, json_at(&doc, array, i), &out[written])) written++;
+				if (read_episode_row(&doc, json_at(&doc, array, i), &out[written])) out[written++].latest_position = start + i + 1;
 			json_free(&doc); free(body);
 			if (count < limit) return written;
 		}
@@ -4876,6 +4875,7 @@ static bool abs_queue_import_resume(void *user, const abs_download_job_t *job,
 	}
 	error[0] = '\0';
 	if (!strcmp(job->kind, ABS_DL_KIND_EPISODE)) {
+		abs_auto_completed(job);
 		if (job->remote_progress < 0) return true;
 		char folder[SONIX_LINKED_PATH_MAX];
 		abs_episode_manifest_t id;

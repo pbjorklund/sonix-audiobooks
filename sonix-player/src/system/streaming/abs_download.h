@@ -277,6 +277,8 @@ typedef struct {
 	double remote_progress;         // seed from the browse view; -1 unknown
 	int remote_finished;
 	long long remote_updated_ms;
+	long long auto_rule; // zero for all explicit requests
+	unsigned auto_card;
 } abs_download_enqueue_t;
 
 // ---------------------------------------------------------------------------

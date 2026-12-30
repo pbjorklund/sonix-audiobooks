@@ -1,4 +1,5 @@
 #include "src/system/streaming/abs_episode_bulk.h"
+#include "src/system/streaming/abs_episode_auto.h"
 #include "src/system/library/audiobookdb.h"
 
 #include <assert.h>
@@ -9,6 +10,8 @@
 // A full show has 1000 eligible rows. Latest sees one local finish and one saved row in its first 50.
 enum { CATALOGUE_SIZE = 1002 };
 static bool progress_ok = true, fail_second_page;
+static int latest_calls, first_episode;
+static bool saved_first, replacement_ready, playing, started, heard, removed;
 
 static void episode_row(abs_episode_row_t *row, int i, bool latest) {
 	*row = (abs_episode_row_t){0};
@@ -32,10 +35,11 @@ int audiobookshelf_latest_episodes(const abs_auth_snapshot_t *auth, const char *
 	(void)auth; (void)op;
 	assert(!strcmp(library, "library"));
 	// Simulate a source that keeps offering full pages past the Latest window.
-	assert(cap == ABS_PAGE_LIMIT && page >= 0 && page <= 1);
+	latest_calls++;
+	assert(cap > 0 && cap <= ABS_PAGE_LIMIT && page >= 0 && page <= 1);
 	if (fail_second_page && page == 1) return -1;
 	int n = 0;
-	for (int i = page * cap; n < cap && i < CATALOGUE_SIZE; i++) episode_row(&out[n++], i, true);
+	for (int i = first_episode + page * cap; n < cap && i < CATALOGUE_SIZE; i++) episode_row(&out[n++], i, true);
 	*more = n == cap;
 	return n;
 }
@@ -50,6 +54,7 @@ void audiobookshelf_progress_free(abs_progress_page_t *page) { (void)page; }
 bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *owner,
 	abs_episode_row_t *rows, int count, http_op_t *op, const abs_progress_page_t *progress, unsigned generation) {
 	(void)auth; (void)op;
+	if (!rows) return generation == abs_download_card_generation() && count == 0 && progress_ok;
 	assert(!generation);
 	assert(progress && !strcmp(owner, "owner") && count == CATALOGUE_SIZE);
 	rows[0].in_progress = true;
@@ -64,16 +69,24 @@ bool audiobookdb_episode_get(const abs_episode_manifest_t *id, abs_episode_check
 	// can be newer than that server list; a synced local checkpoint cannot.
 	if (!strcmp(id->episode, "episode-1")) *out = (abs_episode_checkpoint_t){.dirty = true, .finished = true};
 	else if (!strcmp(id->episode, "episode-3")) *out = (abs_episode_checkpoint_t){.finished = true};
+	else if ((started || heard) && !strcmp(id->episode, "episode-101"))
+		*out = (abs_episode_checkpoint_t){.seconds = 15, .finished = heard};
 	else return false;
 	return true;
 }
 
 bool abs_episode_download_path(const char *server, const char *owner, const char *show,
 	const char *episode, abs_episode_manifest_t *out, char *path, size_t cap) {
-	(void)show; (void)out; (void)path; (void)cap;
 	assert(!strcmp(server, "http://example.test") && !strcmp(owner, "owner"));
-	return !strcmp(episode, "episode-2");
+	if (saved_first && !strcmp(episode, "episode-101")) {
+		if (out) { strcpy(out->server, server); strcpy(out->owner, owner); strcpy(out->show, show); strcpy(out->episode, episode); }
+		snprintf(path, cap, "episode.mp3");
+		return true;
+	}
+	return !strcmp(episode, "episode-2") || (replacement_ready && !strcmp(episode, "episode-102"));
 }
+
+#include "audiobookshelf-auto-test.inc"
 
 int main(int argc, char **argv) {
 	assert(argc == 3);
@@ -81,7 +94,9 @@ int main(int argc, char **argv) {
 	const char *show = latest ? "" : "show";
 	abs_auth_snapshot_t auth = {.profile_id = "profile", .server = "http://example.test"};
 	abs_download_config_t cfg = {.sd_root = argv[1]};
+	if (!strcmp(argv[2], "upgrade")) return test_auto_upgrade(&cfg, &auth);
 	assert(abs_download_init(&cfg));
+	if (!strcmp(argv[2], "auto")) return test_auto(&cfg, &auth);
 	int queued = -1;
 	if (latest) {
 		fail_second_page = true;

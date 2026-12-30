@@ -1,4 +1,5 @@
 #include "abs_episode_playback.h"
+#include "abs_episode_auto.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -151,7 +152,7 @@ bool abs_episode_playback_note(const char *path, double seconds, double duration
 	return true;
 }
 
-// A remote progress update changes the checkpoint, never the download.
+// Only a committed, same-account finish can release an automatic download.
 bool abs_episode_sync_download(const char *server, const char *owner, const char *show, const char *episode,
 	bool finished, double seconds,
 	long long updated_ms, unsigned card, http_op_t *op) {
@@ -168,8 +169,10 @@ bool abs_episode_sync_download(const char *server, const char *owner, const char
 	next.seconds = finished ? id.duration : seconds;
 	next.finished = finished;
 	next.updated_ms = updated_ms;
-	return !http_op_cancelled(op) && card == abs_download_card_generation() && !abs_episode_playback_active(&id) &&
-		audiobookdb_episode_apply(epoch, &base, &next);
+	if (http_op_cancelled(op) || card != abs_download_card_generation() || abs_episode_playback_active(&id) ||
+		!audiobookdb_episode_apply(epoch, &base, &next)) return false;
+	if (finished && !http_op_cancelled(op)) abs_auto_remove_played(&id, card);
+	return true;
 }
 
 bool abs_episode_mark(const abs_episode_manifest_t *id, bool played) {

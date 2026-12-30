@@ -2,8 +2,7 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 WORK=$(mktemp -d "$ROOT/build/abs-podcast-smoke.XXXXXX")
-RUN="$WORK/run"
-CARD="$WORK/card"
+RUN="$WORK/run" CARD="$WORK/card"
 DB="$CARD/.local/audiobooks.db"
 MOCK='' X='' PLAYER='' WINDOW=''
 cleanup() {
@@ -80,15 +79,19 @@ python3 "$ROOT/tools/audiobookshelf_mock.py" --media-dir "$WORK/media" --port-fi
 MOCK=$!
 wait_for server test -s "$WORK/port"
 PORT=$(<"$WORK/port")
-python3 - "$PORT" "$TOKEN" <<'PY'
-import sys
+set_phone_progress() {
+    PORT="$PORT" TOKEN="$TOKEN" python3 - "$1" "$2" <<'PY'
+import json, os, sys
 from urllib.request import Request, urlopen
-url = f'http://127.0.0.1:{sys.argv[1]}/api/me/progress/pod-41/pod41-ep-001'
-req = Request(url, method='PATCH', data=b'{"currentTime":0,"duration":36,"isFinished":false}',
-              headers={'Authorization': 'Bearer ' + sys.argv[2], 'Content-Type': 'application/json'})
-with urlopen(req) as response:
+url = f"http://127.0.0.1:{os.environ['PORT']}/api/me/progress/pod-41/pod41-ep-001"
+body = json.dumps({'currentTime': int(sys.argv[1]), 'duration': 36, 'isFinished': sys.argv[2] == 'true'})
+req = Request(url, method='PATCH', data=body.encode(),
+              headers={'Authorization': 'Bearer ' + os.environ['TOKEN'], 'Content-Type': 'application/json'})
+with urlopen(req, timeout=3) as response:
     assert response.status in (200, 204)
 PY
+}
+set_phone_progress 0 false
 cat >"$WORK/config.ini" <<EOF
 [player]
 volume = 15
@@ -207,6 +210,8 @@ click 124 704 1.4
 shot root
 click 250 736 1
 shot library
+source "$ROOT/tools/audiobookshelf-auto-check.sh"
+if [[ ${SONIX_PODCAST_SMOKE_AUTO:-0} != 0 ]]; then exit 0; fi
 click 250 200 1.4
 wait_for 'show list' request 'GET /api/libraries/lib-pod-2/items?'
 shot shows
@@ -668,15 +673,7 @@ PY
     click 250 282 1.2
     click 250 243 1.2
     shot reconnect-detail
-    PORT="$PORT" TOKEN="$TOKEN" python3 - <<'PY'
-import os
-from urllib.request import Request, urlopen
-url = f"http://127.0.0.1:{os.environ['PORT']}/api/me/progress/pod-41/pod41-ep-001"
-req = Request(url, method='PATCH', data=b'{"currentTime":12,"duration":36,"isFinished":false}',
-              headers={'Authorization': 'Bearer ' + os.environ['TOKEN'], 'Content-Type': 'application/json'})
-with urlopen(req, timeout=3) as response:
-    assert response.status in (200, 204)
-PY
+    set_phone_progress 12 false
     click 250 "$play_y" 1.2
     wait_for 'local Play uses the newer server checkpoint' grep -Eq 'play requested .*Podcast/ABS/.* from 12\.0 s' "$WORK/reconnect.log"
     click 240 732 .6

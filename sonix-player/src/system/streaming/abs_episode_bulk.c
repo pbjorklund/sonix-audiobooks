@@ -1,4 +1,5 @@
 #include "abs_episode_bulk.h"
+#include "abs_episode_auto.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +35,16 @@ static bool queue_rows(const abs_auth_snapshot_t *auth, const char *owner, const
 		if (!deduped) ++*queued;
 	}
 	return true;
+}
+
+bool abs_episode_preload(const abs_auth_snapshot_t *auth, const char *owner, const char *library,
+	unsigned card, const abs_episode_row_t pair[2], http_op_t *op) {
+	abs_auto_rule_t rule;
+	if (!abs_auto_scope(&rule, auth, owner, library, card)) return false;
+	if (rule.keep) return abs_auto_refresh(&rule, auth, op, NULL, 0, false);
+	if (!pair[0].episode_id[0]) return true;
+	int queued = 0, count = pair[1].episode_id[0] ? 2 : 1;
+	return queue_rows(auth, owner, library, pair, count, false, op, card, &queued);
 }
 
 bool abs_episode_queue_unfinished(const abs_auth_snapshot_t *auth, const char *owner,

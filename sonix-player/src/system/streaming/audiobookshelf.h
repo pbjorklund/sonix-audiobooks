@@ -127,9 +127,9 @@ typedef struct {
 	long long published_ms, added_ms;
 	double duration;
 	bool downloaded, finished, in_progress;
+	int latest_position; // One-based source position before dropping malformed entries.
 	uint64_t disk_bytes;
 } abs_episode_row_t;
-// Limit Latest by source position, before dropping invalid, saved or queued rows.
 static inline int abs_latest_page_size(int page, int cap) {
 	if (page < 0 || cap < 1 || page > (ABS_LATEST_EPISODE_LIMIT - 1) / cap) return 0;
 	int left = ABS_LATEST_EPISODE_LIMIT - page * cap;

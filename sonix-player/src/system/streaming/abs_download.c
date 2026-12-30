@@ -6,6 +6,7 @@
 // queue until quiesce and recovery. See abs_download.h for the full contract.
 
 #include "abs_download.h"
+#include "abs_episode_auto.h"
 #include "src/system/net/network_ready.h"
 
 #include <errno.h>
@@ -543,18 +544,19 @@ static int schema_version_locked(void) {
 	return version;
 }
 
+static bool auto_schema_locked(void);
 static bool ensure_schema_locked(void) {
 	int version = schema_version_locked();
 	if (version < 0 || version > 2) {
 		fprintf(stderr, "abs-download: refusing download database schema version %d\n", version);
 		return false;
 	}
-	if (version == 2) return db_exec(SCHEMA_SQL);
+	if (version == 2) return db_exec(SCHEMA_SQL) && auto_schema_locked();
 	if (!db_exec("BEGIN IMMEDIATE")) return false;
 	bool ok = version != 1 ||
 		(db_exec("ALTER TABLE DOWNLOAD_JOB ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''") &&
 		 db_exec("DROP INDEX IF EXISTS download_job_unfinished"));
-	if (ok && db_exec(SCHEMA_SQL) && db_exec("PRAGMA user_version=2") && db_exec("COMMIT")) return true;
+	if (ok && db_exec(SCHEMA_SQL) && auto_schema_locked() && db_exec("PRAGMA user_version=2") && db_exec("COMMIT")) return true;
 	db_exec("ROLLBACK");
 	return false;
 }
@@ -1054,17 +1056,12 @@ static bool copy_request_string(char *out, size_t size, const char *value, bool 
 	return true;
 }
 
+static bool auto_bind_locked(const abs_download_enqueue_t *, long long, bool);
 static bool run_enqueue(const abs_download_enqueue_t *req, bool is_book, long long *job_id_out,
 						bool *deduped_out, char *error, size_t error_size) {
-	if (error_size) {
-		error[0] = '\0';
-	}
-	if (deduped_out) {
-		*deduped_out = false;
-	}
-	if (job_id_out) {
-		*job_id_out = 0;
-	}
+	if (error_size) error[0] = '\0';
+	if (deduped_out) *deduped_out = false;
+	if (job_id_out) *job_id_out = 0;
 	if (!req || !error || !error_size) {
 		return false;
 	}
@@ -1222,7 +1219,7 @@ static bool run_enqueue(const abs_download_enqueue_t *req, bool is_book, long lo
 			return false;
 		}
 	}
-	if (!db_exec("COMMIT")) {
+	if ((!is_book && !auto_bind_locked(req, existing, inserted_now)) || !db_exec("COMMIT")) {
 		db_exec("ROLLBACK");
 		snprintf(error, error_size, "Cannot commit the queue row");
 		pthread_mutex_unlock(&lock);
@@ -1480,6 +1477,8 @@ static bool erase_job_locked(const abs_download_job_t *j) {
 	}
 	return true;
 }
+
+#include "abs_auto_store.inc"
 
 bool abs_download_remove(long long job_id, char *error, size_t error_size) {
 	if (error_size) {

@@ -50,17 +50,17 @@ mkdir -p "$WORK/offline"
 # ---------------------------------------------------------------------------
 cd "$PLAYER"
 FLAGS=(-O1 -g -DHOST_BUILD=1 -D_FILE_OFFSET_BITS=64 -I. -Ilvgl -DLV_CONF_INCLUDE_SIMPLE=1
-	-ffunction-sections -fdata-sections -fsanitize=address,undefined -fno-omit-frame-pointer)
+	-ffunction-sections -fdata-sections '-fsanitize=address,undefined' -fno-omit-frame-pointer)
 read -r -a CODEC_CFLAGS <<< "$(pkg-config --cflags opusfile wavpack)"
 read -r -a CODEC_LIBS <<< "$(pkg-config --libs opusfile wavpack)"
 FLAGS+=("${CODEC_CFLAGS[@]}")
-LINK=(-Wl,--gc-sections -lm -lpthread -ldl "${CODEC_LIBS[@]}")
+LINK=('-Wl,--gc-sections' -lm -lpthread -ldl "${CODEC_LIBS[@]}")
 SOURCES=(../tools/audiobookshelf-queue-transfer-test.c
 	src/system/streaming/audiobookshelf.c src/system/streaming/abs_profiles.c src/system/streaming/abs_cover.c
 	src/system/streaming/abs_download.c src/system/streaming/abs_episode_card.c src/system/streaming/streamturn.c
 	src/system/streaming/abs_history.c src/system/streaming/abs_episode_progress.c
 	src/system/streaming/abs_episode_playback.c src/system/streaming/abs_episode_stream.c
-	src/system/streaming/abs_show_reader.c
+	src/system/streaming/abs_show_reader.c src/system/streaming/abs_episode_auto.c
 	src/system/library/audiobookdb.c src/system/library/library.c
 	# The test drives the REAL audiobookscan (the §8.3 scan-completion import
 	# runs through the §8.5 line-592 notification), so the scanner's own stack

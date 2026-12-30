@@ -477,7 +477,6 @@ if [[ ${1:-} == local ]]; then
     exit 0
 fi
 if [[ ${1:-} == saved ]]; then
-    mkdir -p "$CARD/.local"
     sqlite3 "$CARD/.local/tidal-saved.db" "CREATE TABLE saved(id TEXT UNIQUE NOT NULL,title TEXT,artist TEXT,cover TEXT,released TEXT,tracks INTEGER); INSERT INTO saved VALUES('22','Local Bookmark','','','',0);"
     touch "$WORK/reject-saved"
     click 180 309
@@ -506,8 +505,8 @@ if [[ ${1:-} == saved ]]; then
     assert_label saved-link-menu 'Auto-link albums'
     click 320 156
     sleep 1
-    [[ -s "$CARD/.local/tidal-cache/21.keep" ]] || exit 1
     grep -Fx '!Saved Artist/Account Saved Album [21]/Imported.flac' "$CARD/.local/tidal-cache/21.keep"
+    sha256sum "$album/Imported.flac"{,.tags} "$CARD/.local/tidal-cache/21."{keep,link.tags} >"$WORK/linked.sha256"
     if grep -Eq 'GET /audio/|GET /users/1/favorites/albums' "$WORK/mock.log"; then exit 1; fi
     sleep 2 # Let the linked-count notification dismiss before tapping a row.
     click 235 180
@@ -519,6 +518,7 @@ if [[ ${1:-} == saved ]]; then
     click 295 328
     shot saved-removed
     assert_label saved-removed 'Local Bookmark'
+    sha256sum -c "$WORK/linked.sha256"
     if assert_label saved-removed 'Account Saved'; then exit 1; fi
     click 43 88
     click 180 524

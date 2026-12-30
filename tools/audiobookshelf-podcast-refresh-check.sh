@@ -1,16 +1,6 @@
 #!/usr/bin/env bash
 # Sourced by the podcast smoke harness with the show list or Latest open.
 # shellcheck disable=SC2154
-mark_phone_finished() {
-    PORT="$PORT" TOKEN="$TOKEN" python3 - <<'PY'
-import os
-from urllib.request import Request, urlopen
-url = f"http://127.0.0.1:{os.environ['PORT']}/api/me/progress/pod-41/pod41-ep-001"
-with urlopen(Request(url, method='PATCH', data=b'{"currentTime":36,"duration":36,"isFinished":true}', headers={
-    'Authorization': 'Bearer ' + os.environ['TOKEN'], 'Content-Type': 'application/json'})) as response:
-    assert response.status in (200, 204)
-PY
-}
 refresh_podcast_list() {
     click 430 88 .5
     shot podcast-actions
@@ -60,7 +50,7 @@ elif [[ ${SONIX_PODCAST_SMOKE_SHOW_REFRESH:-0} == 1 ]]; then
     wait_for 'show episode list' request 'GET /api/items/pod-41?expanded=1 '
     shot show-before-refresh
     grep_label show-before-refresh 'Episode 001' || fail 'show did not render the unfinished episode'
-    mark_phone_finished
+    set_phone_progress 36 true
     refresh_podcast_list
     shot show-refreshed
     grep_label show-refreshed 'Episode 001' || fail 'refreshed show lost the episode'
@@ -86,7 +76,7 @@ else
     played_marker=$(retained_episode pod41-ep-001)
     played_audio="${played_marker%/*}/$(awk -F= '$1=="audio" {print $2}' "$played_marker")"
     [[ -s $played_audio ]] || fail 'fixture was not downloaded'
-    mark_phone_finished
+    set_phone_progress 36 true
     click 43 88 .6
     shot podcasts-home
     grep_label podcasts-home Refresh || fail 'Podcast home did not offer Refresh'
