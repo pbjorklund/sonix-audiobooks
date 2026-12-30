@@ -12,6 +12,7 @@ typedef struct {
 	int track_number; // 0 if unknown
 	int disc_number;  // 0 if unknown, which is read as disc one; see below
 	int year;		  // 0 if unknown
+	long tidal_track_id; // Embedded track URL: 0 if absent, -1 on malformed or conflicting IDs.
 	bool has_tags;	  // true if any tag field was found
 
 	// Marked as a compilation: COMPILATION (or ITUNESCOMPILATION) in Vorbis

@@ -88,6 +88,23 @@ def main():
                                 "-metadata", f"compilation={flag}", str(path)], check=True)
                 check(probe, path, flag == "1", "Narrator" if flag == "1" else "Author")
                 count += 1
+        # A track URL is an identity hint, not a network request. Keep conflicting
+        # tags distinct from missing ones so a filename cannot overrule them.
+        prefix = b"https://tidal.com/browse/track/"
+        for urls, expected in [([prefix + b"12345"], 12345), ([prefix + b"0"], -1),
+                               ([prefix + b"-42"], -1), ([prefix + b"2147483648"], -1),
+                               ([prefix + b"42\0other"], -1), ([prefix + b"42/other"], -1),
+                               ([b"https://other.invalid/?url=" + prefix + b"123"], 0),
+                               ([prefix + b"42", prefix + b"42"], 42),
+                               ([prefix + b"42", prefix + b"43", prefix + b"42"], -1)]:
+            path = root / "import.flac"
+            comments = [b"uRl=" + url for url in urls]
+            body = struct.pack("<II", 0, len(comments)) + b"".join(
+                struct.pack("<I", len(c)) + c for c in comments)
+            path.write_bytes(b"fLaC\x00\x00\x00\x22" + bytes(34) + b"\x84" + len(body).to_bytes(3, "big") + body)
+            actual = subprocess.check_output([probe, "--tidal-id", str(path)], text=True)
+            assert int(actual) == expected, (urls, actual, expected)
+            count += 1
         # APE tag-only fixture: this suite tests the tag reader, not APE audio decoding.
         path = root / "tags.ape"
         items = {"Artist": "Narrator", "Album Artist": "Author", "Compilation": "1"}

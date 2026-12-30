@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 #include "abs_profiles.h" // abs_auth_snapshot_t
+#include "src/system/net/http.h" // http_op_t
 
 // ---------------------------------------------------------------------------
 // The authenticated Audiobookshelf cover cache (spec §9.1 cover endpoint and
@@ -13,7 +14,7 @@
 // The detail screen needs the tapped book's artwork, and ABS serves that only
 // behind its Bearer token:
 //
-//     GET /api/items/{itemId}/cover?format=jpeg&width=900&height=1280
+//     GET /api/items/{itemId}/cover?format=jpeg&width=900
 //
 // The reviewed route supports width/height/format at both fixture revisions.
 // The server scales its source to this size; the player then decodes the file
@@ -96,5 +97,19 @@ void abs_cover_quiesce(void);
 bool abs_cover_fetch(const abs_auth_snapshot_t *auth, const char *item_id,
 					 const volatile int *cancel, char *path_out, size_t path_size,
 					 char *error, size_t error_size);
+
+// Small width-only variant, cached separately from the larger detail image.
+bool abs_cover_fetch_shelf(const abs_auth_snapshot_t *auth, const char *item_id,
+					 char *path_out, size_t path_size);
+bool abs_cover_fetch_shelf_op(const abs_auth_snapshot_t *auth, const char *item_id,
+	http_op_t *op, char *path_out, size_t path_size);
+
+// Read-only lookup; not a network operation and does not require a login.
+bool abs_cover_cached(const char *server, const char *item, char *out, size_t cap);
+bool abs_cover_cached_shelf(const char *server, const char *item, char *out, size_t cap);
+
+// Store optional artwork next to verified episode audio in a card-checked folder.
+bool abs_cover_download_episode(const abs_auth_snapshot_t *auth, const char *show, const char *folder,
+	const volatile int *cancel, http_op_t *op);
 
 #endif /* ABS_COVER_H */

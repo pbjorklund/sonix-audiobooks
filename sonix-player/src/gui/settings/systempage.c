@@ -21,6 +21,7 @@
 #include "src/system/device/power.h"
 #include "src/system/device/sysinfo.h"
 #include "src/system/device/system.h"
+#include "src/system/device/usb.h"
 
 lv_obj_t *systempage_screen;
 lv_obj_t *sysinfo_screen;
@@ -98,8 +99,17 @@ static void factory_clicked_cb(lv_event_t *e) {
 // The Adwaita red, from the same palette as the rest of the interface.
 #define BAR_RED lv_color_make(224, 27, 36)
 
-// Below this share of free space the bar turns red.
-#define SD_LOW_PERCENT 10
+static void sd_warning_tick(lv_timer_t *timer) {
+	(void)timer;
+	static bool warned;
+	if (!storage_card_attached() || usb_storage_active()) { warned = false; return; }
+	if (!power_screen_is_on()) return;
+	sysinfo_storage_t usage;
+	if (!sysinfo_sd_usage(&usage)) return;
+	bool low = sysinfo_sd_space_low(&usage);
+	if (low && !warned) gui_notify_popup("sd_card_low");
+	warned = low;
+}
 
 static lv_obj_t *sd_value;
 static lv_obj_t *sd_bar;
@@ -131,11 +141,7 @@ static void sd_refresh(void) {
 	lv_obj_set_hidden(sd_bar, false);
 	lv_bar_set_value(sd_bar, usage.used_percent, LV_ANIM_OFF);
 
-	// Red once free space drops below the threshold. The comparison is integer
-	// and multiplies instead of dividing: a percentage computed first would
-	// lose exactly the borderline cases, and on a two-terabyte card free * 100
-	// still fits comfortably in 64 bits.
-	bool low = usage.free * 100 <= usage.total * SD_LOW_PERCENT;
+	bool low = sysinfo_sd_space_low(&usage);
 	lv_obj_set_style_bg_color(sd_bar, low ? BAR_RED : theme()->accent, LV_PART_INDICATOR);
 }
 
@@ -295,6 +301,8 @@ void systempage_init(gui_config_t *cfg) {
 	// system-info.json was read at startup, before the display: the simulator
 	// sizes its window from the model named in it.
 	build_sysinfo_page(cfg);
+	lv_timer_t *sd_timer = lv_timer_create(sd_warning_tick, 30000, NULL);
+	if (sd_timer) lv_timer_ready(sd_timer);
 
 	lv_obj_t *container = settingsrow_page(systempage_screen, cfg, "system");
 

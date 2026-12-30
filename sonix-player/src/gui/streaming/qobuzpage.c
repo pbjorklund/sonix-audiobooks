@@ -29,6 +29,7 @@
 #include "src/system/device/system.h"
 #include "src/system/core/utils.h"
 #include "src/system/net/wifi.h"
+#include "src/system/net/network_ready.h"
 #include "src/system/net/wifitransfer.h"
 
 // ---------------------------------------------------------------------------
@@ -1325,7 +1326,6 @@ static void queue_watch_cb(lv_timer_t *timer) {
 	// awake is only ever lowered here.
 	bool library_queue = playlist_is_library_backed();
 	if (library_queue) {
-		qobuzcache_set_protected(NULL, 0);
 		waiting_for_track = false;
 	}
 
@@ -1342,17 +1342,24 @@ static void queue_watch_cb(lv_timer_t *timer) {
 	int count = playlist_count();
 	int current = playlist_current_index();
 
-	static char queued[QOBUZCACHE_PROTECTED_MAX][512];
-	static const char *queued_ptr[QOBUZCACHE_PROTECTED_MAX];
-	int protect = 0;
-	for (int i = current; !library_queue && i >= 0 && i < count && protect < QOBUZCACHE_PROTECTED_MAX; i++) {
-		if (playlist_path_at(i, queued[protect], sizeof(queued[0]))) {
-			queued_ptr[protect] = queued[protect];
-			protect++;
+	// Cache pruning only needs a new protected window when the queue moves.
+	static unsigned protected_revision;
+	static int protected_from = -2;
+	unsigned revision = playlist_revision();
+	int from = library_queue ? -1 : current;
+	if (revision != protected_revision || from != protected_from) {
+		static char queued[QOBUZCACHE_PROTECTED_MAX][512];
+		const char *queued_ptr[QOBUZCACHE_PROTECTED_MAX];
+		int protect = 0;
+		for (int i = from; i >= 0 && i < count && protect < QOBUZCACHE_PROTECTED_MAX; i++) {
+			if (playlist_path_at(i, queued[protect], sizeof(queued[0]))) {
+				queued_ptr[protect] = queued[protect];
+				protect++;
+			}
 		}
-	}
-	if (!library_queue) {
 		qobuzcache_set_protected(queued_ptr, protect);
+		protected_revision = revision;
+		protected_from = from;
 	}
 
 	// The first missing one in the window, `current` included: if that one is
@@ -2247,17 +2254,7 @@ static void open_wifi_settings_cb(lv_event_t *e) {
 // Whether the network is actually up. Qobuz has nothing to show without it:
 // every list comes from the server, and with no IP address each request ends in
 // a generic error that does not tell the user the one thing they need to know.
-static bool wifi_is_connected(void) {
-#ifdef HOST_BUILD
-	// The simulator runs on a machine that has a network but no wlan0: without
-	// this the page would not be testable.
-	return true;
-#else
-	wifi_status_t status;
-	wifi_get_status(&status);
-	return status.state == WIFI_STATE_CONNECTED && status.ip[0] != '\0';
-#endif
-}
+static bool wifi_is_connected(void) { return network_ready(); }
 
 static void rebuild_home(void) {
 	lv_obj_clean(home_container);

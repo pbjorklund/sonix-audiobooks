@@ -26,6 +26,7 @@
 #include "src/system/library/library.h"
 #include "src/system/streaming/radio.h"
 #include "src/system/net/wifi.h"
+#include "src/system/net/network_ready.h"
 
 lv_obj_t *radiopage_screen;
 lv_obj_t *radiolist_screen;
@@ -161,17 +162,7 @@ static const char *stored_empty_message(void);
 
 // ---------------------------------------------------------------------------
 
-static bool wifi_is_connected(void) {
-#ifdef HOST_BUILD
-	// The simulator runs on a machine with a network and no wlan0 to ask
-	// about, so the gate would be permanently shut and the page untestable.
-	return true;
-#else
-	wifi_status_t status;
-	wifi_get_status(&status);
-	return status.state == WIFI_STATE_CONNECTED && status.ip[0] != '\0';
-#endif
-}
+static bool wifi_is_connected(void) { return network_ready(); }
 
 static void hide(lv_obj_t *o) {
 	if (o) {

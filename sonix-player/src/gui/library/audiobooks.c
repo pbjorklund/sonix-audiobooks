@@ -1,5 +1,6 @@
 #include "audiobooks.h"
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,11 +21,14 @@
 #include "src/gui/shell/theme.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
+#include "src/system/core/utils.h"
 #include "src/system/device/power.h"
 #include "src/system/library/audiobookdb.h"
+#include "src/system/net/wifi.h"
 #include "src/system/playback/audiobook.h"
 #include "src/system/playback/device_state.h"
-#include "src/system/playback/sleeptimer.h"
+#include "src/system/playback/playlist.h"
+#include "src/system/streaming/audiobookshelf.h"
 
 lv_obj_t *audiobooks_screen;
 lv_obj_t *audiobooksettings_screen;
@@ -679,23 +683,77 @@ static void play_from(const char *book, const char *file, double seconds) {
 	free(list);
 }
 
-static void play_book(const char *book) {
+typedef struct {
+	char book[512], file[512];
+	unsigned serial, card, queue;
+	lv_obj_t *screen;
+	void (*on_started)(void);
+} book_start_t;
+
+static unsigned book_start_serial;
+
+static void play_book_now(const char *book, void (*on_started)(void)) {
 	char file[512];
 	double resume = 0;
-	if (!audiobook_resume_point(book, file, sizeof(file), &resume)) {
+	if (!audiobook_resume_point(book, file, sizeof(file), &resume)) return;
+	play_from(book, file, resume);
+	audiobookdb_touch(book);
+	player_refresh_now_playing();
+	if (on_started) on_started();
+}
+
+static void book_start_done(void *user) {
+	book_start_t *request = user;
+	if (request->serial == book_start_serial && request->card == audiobookdb_history_generation() &&
+		request->queue == playlist_revision() && request->screen == lv_screen_active())
+		play_book_now(request->book, request->on_started);
+	free(request);
+}
+
+static void *book_start_worker(void *user) {
+	book_start_t *request = user;
+	thread_be_background("ABS book resume");
+	audiobookshelf_book_refresh_position(request->book, request->file);
+	if (!gui_post(book_start_done, request)) free(request);
+	return NULL;
+}
+
+void audiobooks_play_resume(const char *book, void (*on_started)(void)) {
+	if (!book || !book[0]) return;
+	unsigned serial = ++book_start_serial;
+#ifndef HOST_BUILD
+	wifi_status_t wifi;
+	wifi_get_status(&wifi);
+	if (wifi.state != WIFI_STATE_CONNECTED || !wifi.ip[0]) {
+		play_book_now(book, on_started);
 		return;
 	}
-	play_from(book, file, resume);
-
-	audiobookdb_touch(book); // the order by last listened moves it to the top
-	player_refresh_now_playing();
-	player_sheet_open(true);
+#endif
+	book_start_t *request = calloc(1, sizeof(*request));
+	if (request && audiobook_resume_point(book, request->file, sizeof(request->file), NULL)) {
+		snprintf(request->book, sizeof(request->book), "%s", book);
+		request->serial = serial;
+		request->card = audiobookdb_history_generation();
+		request->queue = playlist_revision();
+		request->screen = lv_screen_active();
+		request->on_started = on_started;
+		pthread_t worker;
+		if (!pthread_create(&worker, NULL, book_start_worker, request)) {
+			pthread_detach(worker);
+			return;
+		}
+	}
+	free(request);
+	play_book_now(book, on_started);
 }
+
+static void open_book_player(void) { player_sheet_open(true); }
 
 void audiobooks_play_at(const char *book, const char *file, double seconds) {
 	if (!book || !book[0] || !file || !file[0]) {
 		return;
 	}
+	book_start_serial++; // an explicit bookmark supersedes a pending resume
 	play_from(book, file, seconds);
 	// Written through: this is where the book now stands, whatever comes next.
 	audiobookdb_save_position(book, file, seconds);
@@ -722,7 +780,7 @@ static void book_clicked_cb(lv_event_t *e) {
 	}
 	char book[512];
 	snprintf(book, sizeof(book), "%s", found);
-	play_book(book);
+	audiobooks_play_resume(book, open_book_player);
 }
 
 static void books_sort_cb(lv_event_t *e) { sort_menu_show(lv_event_get_current_target(e), books_list, reload_books); }
@@ -1210,7 +1268,6 @@ static lv_obj_t *make_pill(lv_obj_t *parent, const char *text, int value, lv_eve
 static lv_obj_t *stop_chapter_switch;
 static lv_obj_t *duration_total_pill;
 static lv_obj_t *duration_chapter_pill;
-static settingsrow_duration_t sleep_row;
 static toggle_pills_t rewind_card;
 static lv_obj_t *rewind_pill[REWIND_CHOICES];
 static const int REWIND_VALUES[REWIND_CHOICES] = {3, 5, 7, 10};
@@ -1230,11 +1287,6 @@ static void refresh_settings_page(void) {
 		lv_obj_remove_state(stop_chapter_switch, LV_STATE_CHECKED);
 	}
 
-	// The control centre switches this timer too, so the switch and the
-	// wheels are read again rather than trusted from the last visit.
-	settingsrow_duration_set_minutes(&sleep_row, sleeptimer_minutes(SLEEPTIMER_AUDIOBOOK));
-	settingsrow_duration_expanded(&sleep_row, sleeptimer_enabled(SLEEPTIMER_AUDIOBOOK));
-	settingsrow_duration_repaint(&sleep_row);
 
 	bool rewind_on = audiobook_rewind_enabled();
 	if (rewind_on) {
@@ -1263,16 +1315,6 @@ static void stop_chapter_cb(lv_event_t *e) {
 	audiobook_set_stop_at_chapter_end(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
 }
 
-static void sleep_toggle_cb(lv_event_t *e) {
-	(void)e;
-	sleeptimer_set_enabled(SLEEPTIMER_AUDIOBOOK, lv_obj_has_state(sleep_row.toggle, LV_STATE_CHECKED));
-	refresh_settings_page();
-}
-
-static void sleep_wheel_cb(lv_event_t *e) {
-	(void)e;
-	sleeptimer_set_minutes(SLEEPTIMER_AUDIOBOOK, settingsrow_duration_minutes(&sleep_row));
-}
 
 static void rewind_toggle_cb(lv_event_t *e) {
 	audiobook_set_rewind_enabled(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
@@ -1308,8 +1350,6 @@ static void build_settings_page(gui_config_t *cfg) {
 	// The same wheels as the music page. "End of chapter" is not among the
 	// choices here -- it is not a length, and the row above is the switch for
 	// it.
-	settingsrow_toggle_duration(container, "sleep_timer", sleep_toggle_cb, sleep_wheel_cb, &sleep_row);
-	settingsrow_duration_set_minutes(&sleep_row, sleeptimer_minutes(SLEEPTIMER_AUDIOBOOK));
 
 	build_toggle_pills(container, "audiobook_rewind_after_pause", rewind_toggle_cb, &rewind_card);
 	static const char *const REWIND_LABELS[REWIND_CHOICES] = {"audiobook_3_sec", "audiobook_5_sec", "audiobook_7_sec", "audiobook_10_sec"};

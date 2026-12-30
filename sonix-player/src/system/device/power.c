@@ -29,6 +29,7 @@
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/podcastdl.h"
 #include "src/system/streaming/tidalcache.h"
+#include "src/system/streaming/tidalkeep.h"
 #include "src/system/device/adb.h"
 #include "src/system/library/library.h"
 #include "src/system/remote/airplay.h"
@@ -643,13 +644,7 @@ static bool wifi_in_use(void) {
 		   qobuzcache_network_wanted() || tidalcache_downloading_id() > 0 || tidalcache_network_wanted() ||
 		   podcastcache_downloading_id() > 0 || podcastcache_network_wanted() || podcastdl_busy() ||
 		   lastfm_network_wanted() || ota_busy() ||
-		   // §8.3/§8.5, this wave: the Audiobookshelf download queue is the
-		   // same kind of network work as those *_downloading_id()>0 halves --
-		   // one FETCHING/DOWNLOADING/FINALIZING job at a time, each waiting
-		   // on the server like a cached-track fetch would. A queue in
-		   // WAITING_NETWORK/PAUSED holds no network activity and counts as
-		   // nothing here, which is honest: it resumes when the radio comes
-		   // back anyway.
+		   // A paused or offline ABS job does not need the radio.
 		   abs_download_busy();
 }
 
@@ -698,6 +693,7 @@ static bool bluetooth_in_use(void) {
 // user doing something, and switching off under their fingers is not what a
 // shutdown timer is for.
 static bool player_is_busy(bool playing, uint32_t input_idle) {
+	tidalkeep_state_t downloads = tidalkeep_state();
 	return playing ||							   // a track or a station
 		   input_idle < POWER_TICK_MS * 4 ||	   // a key just pressed
 		   usbdac_is_active() ||				   // a computer feeding the DAC
@@ -707,10 +703,8 @@ static bool player_is_busy(bool playing, uint32_t input_idle) {
 		   audiobookdb_scan_running() || wifitransfer_running() || dlna_running() || airplay_running() ||
 		   sonixlink_is_connected() || // a phone driving the player, not a switch left on
 		   qobuzcache_downloading_id() > 0 || tidalcache_downloading_id() > 0 || podcastcache_downloading_id() > 0 ||
-		   // §8.3/§8.5, this wave: an Audiobookshelf download in flight is
-		   // work on the card and against the server, exactly the doing that
-		   // holds the shutdown timer at zero -- and it must not be interrupted
-		   // by a standby that suspends the SoC out from under the transfer.
+		   // Album lookups, manifest reads and native podcasts can run with the screen off.
+		   downloads.collecting || downloads.current || podcastdl_busy() ||
 		   abs_download_busy() || // an active queue job, on the card and the network
 		   ota_busy();			   // a firmware update being fetched
 }

@@ -1,7 +1,7 @@
 #define _GNU_SOURCE 1
 
 #include "http.h"
-
+#include "network_ready.h"
 #include "src/system/net/tls.h"
 #include "src/system/core/lang.h"
 
@@ -417,10 +417,8 @@ static bool conn_write_all_op(conn_t *c, const char *data, size_t len, http_op_t
 static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, char *err, size_t err_size, http_op_t *op) {
 	c->fd = -1;
 	c->tls = NULL;
-	if (err && err_size) {
-		err[0] = 0;
-	}
-
+	if (err && err_size) err[0] = 0;
+	if (!network_ready()) { set_last_error("%s", tr("enable_wi_fi_first")); return false; }
 	bool published = false;
 	c->fd = connect_to(u->host, u->port, timeout_secs, op, &published);
 	if (c->fd < 0) {
@@ -800,13 +798,13 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 					 "%s %s HTTP/1.0\r\n"
 					 "Host: %s\r\n"
 					 "User-Agent: " HTTP_USER_AGENT "\r\n"
-					 "Accept: */*\r\n"
+					 "Accept: %s\r\n"
 					 "Accept-Encoding: identity\r\n"
 					 "Connection: close\r\n"
 					 "%s"
 					 "%s"
 					 "\r\n",
-					 method, u->path, host_header, body_headers, extra_headers ? extra_headers : "");
+					 method, u->path, host_header, req->accept ? req->accept : "*/*", body_headers, extra_headers ? extra_headers : "");
 	// Compare the length against the buffer, not just against zero: snprintf
 	// truncates but returns what it would have written, so an over-long
 	// request would put bytes from past the end of the stack on the wire. It
@@ -1032,13 +1030,20 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 		// A relative Location keeps the scheme and authority it came from; an
 		// absolute one may switch between http and https, and plenty of hosts
 		// answer port 80 with nothing but a redirect to their https self.
+		char next[2600];
 		if (location[0] == '/') {
 			char base[512];
 			snprintf(base, sizeof(base), "%s://%s:%d", u.secure ? "https" : "http", u.host, u.port);
-			snprintf(current, sizeof(current), "%s%s", base, location);
-		} else {
-			snprintf(current, sizeof(current), "%s", location);
+			snprintf(next, sizeof(next), "%s%s", base, location);
+		} else snprintf(next, sizeof(next), "%s", location);
+		if (!url_same_origin(current, next)) {
+			if ((hop_req.op && hop_req.op->same_origin_only) || hop_req.same_origin_only) {
+				set_last_error("request redirect changed origin");
+				return false;
+			}
+			hop_req.extra_headers = NULL;
 		}
+		snprintf(current, sizeof(current), "%s", next);
 	}
 	return false;
 }
@@ -1197,7 +1202,13 @@ bool http_stream_open_ex_op(http_stream_t *st, const char *url, const char *extr
 		// Bearer credentials belong to the original server. Audiobookshelf may
 		// redirect media to object storage; follow it, but never disclose its
 		// Authorization header to a different origin.
-		if (!url_same_origin(current, next)) hop_headers = NULL;
+		if (!url_same_origin(current, next)) {
+			if (op && op->same_origin_only) {
+				set_last_error("media redirect changed origin");
+				return false;
+			}
+			hop_headers = NULL;
+		}
 		snprintf(current, sizeof(current), "%s", next);
 	}
 	return false;

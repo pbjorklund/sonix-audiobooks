@@ -8,28 +8,25 @@
 // The download queue's media surface (§8.2/§8.5) is declared against the
 // queue's types: the ops receive jobs, file rows and plans, never tokens.
 #include "abs_download.h"
+#include "abs_profiles.h"
+#include "abs_progress_page.h"
 
 #define ABS_ID_MAX 96
+#define ABS_HOME_PER_SHELF 4
 #define ABS_NAME_MAX 256
 #define ABS_URL_MAX 1024
 #define ABS_PAGE_LIMIT 40
+#define ABS_LATEST_EPISODE_LIMIT 50
 #define ABS_TRACK_MAX 256
 
-// §10.1 separate limits. A book list always takes a server page of 40 items;
-// these are independent because the GUI's row pool (ABS_PAGE_LIMIT) could
-// later differ from the server contract. Search asks the server for 101
-// matches but keeps 100: the 101st usable match is `has_more` evidence, never
-// a displayed row.
+// Book requests are independent of the GUI row pool. Search uses the extra
+// match only to determine whether there are more results (§10.1).
 #define ABS_BROWSE_PAGE_LIMIT 40
 #define ABS_SEARCH_REQUEST_LIMIT 101
 #define ABS_SEARCH_DISPLAY_LIMIT 100
 
-// §10.2 group bounds. The GUI shows one filterdata group as client-side pages
-// of ABS_GROUP_UI_PAGE_LIMIT rows; the projection behind it is hard-bounded
-// BEFORE allocation at ABS_FILTER_GROUP_LIMIT entries and
-// ABS_FILTER_GROUP_BYTES_MAX bytes, so a multi-megabyte filterdata can never
-// expand into an unbounded array -- past either bound the first bounded,
-// pageable set is retained and the caller is told (TRUNCATED).
+// §10.2: page groups locally. Bound both projection size and entry count
+// before allocation and report truncation when either limit is reached.
 #define ABS_GROUP_UI_PAGE_LIMIT 40
 #define ABS_FILTER_GROUP_LIMIT 512
 #define ABS_FILTER_GROUP_BYTES_MAX (192 * 1024)
@@ -53,6 +50,7 @@ typedef enum {
 	ABS_FILTER_SERIES, // value: series object id
 	ABS_FILTER_GENRE,  // value: the genre string itself (never an id, §10.1)
 	ABS_FILTER_TAG,    // value: the tag string itself (never an id, §10.1)
+	ABS_FILTER_PROGRESS, // value: audio-in-progress
 } abs_browse_filter_t;
 
 // Bounded browse query (§10.3): fixed-size fields, no allocation; pass by
@@ -89,6 +87,7 @@ typedef struct {
 	double progress;
 	bool finished;
 	int tracks;
+	int unheard; // podcast only; -1 when account progress is unavailable
 } audiobookshelf_item_t;
 
 typedef struct {
@@ -104,6 +103,56 @@ typedef struct {
 	// check; this is what recovery compares a pre-existing file against.
 	long long size;
 } audiobookshelf_track_t;
+
+typedef struct {
+	char show_id[ABS_ID_MAX];
+	char episode_id[ABS_ID_MAX];
+	char file_id[ABS_ID_MAX];
+	long long file_updated_ms;
+	long long published_ms;
+	char title[ABS_NAME_MAX];
+	char description[8192];
+	audiobookshelf_track_t track;
+	int chapter_count;
+	struct { double start; char title[96]; } chapters[128];
+} abs_episode_t;
+
+bool audiobookshelf_episode(const abs_auth_snapshot_t *auth, const char *show_id,
+	const char *episode_id, abs_episode_t *out, http_op_t *op);
+
+typedef struct {
+	char show_id[ABS_ID_MAX];
+	char episode_id[ABS_ID_MAX];
+	char title[ABS_NAME_MAX];
+	long long published_ms, added_ms;
+	double duration;
+	bool downloaded, finished, in_progress;
+	int latest_position; // One-based source position before dropping malformed entries.
+	uint64_t disk_bytes;
+} abs_episode_row_t;
+static inline int abs_latest_page_size(int page, int cap) {
+	if (page < 0 || cap < 1 || page > (ABS_LATEST_EPISODE_LIMIT - 1) / cap) return 0;
+	int left = ABS_LATEST_EPISODE_LIMIT - page * cap;
+	return left < cap ? left : cap;
+}
+
+// Returns whether a verified server progress snapshot was applied. Local badges may still be set on false.
+bool audiobookshelf_episode_badges(const abs_auth_snapshot_t *auth, const char *owner,
+	abs_episode_row_t *rows, int count, http_op_t *op, const abs_progress_page_t *progress, unsigned generation);
+
+int audiobookshelf_podcast_shows(const abs_auth_snapshot_t *auth, const char *library,
+	const char *search, int page, int order, audiobookshelf_item_t *out, int cap, bool *more, http_op_t *op);
+void audiobookshelf_episode_show_title(const abs_auth_snapshot_t *auth, const char *show, http_op_t *op,
+	char title[ABS_NAME_MAX]);
+void audiobookshelf_podcast_unheard(const abs_progress_page_t *progress, const char *owner,
+	audiobookshelf_item_t *shows, int count);
+int audiobookshelf_recent_heard(const abs_auth_snapshot_t *auth, const abs_progress_page_t *snapshot, const char *owner,
+	const char *library, int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op);
+int audiobookshelf_latest_episodes(const abs_auth_snapshot_t *auth, const char *library,
+	int page, abs_episode_row_t *out, int cap, bool *more, http_op_t *op);
+// Caller owns *out, including for an empty valid show. A negative count is an error.
+int audiobookshelf_show_episodes(const abs_auth_snapshot_t *auth, const char *show,
+	http_op_t *op, abs_episode_row_t **out, int *status_out);
 
 typedef struct {
 	audiobookshelf_item_t item;
@@ -209,6 +258,9 @@ void audiobookshelf_clear_credentials(void);
 
 // All network calls block and belong on a worker thread.
 int audiobookshelf_libraries(audiobookshelf_library_t *out, int max);
+// Two bounded shelves from the same authenticated library request.
+bool audiobookshelf_home(const abs_auth_snapshot_t *auth, const char *library,
+		audiobookshelf_item_t items[2][ABS_HOME_PER_SHELF], int counts[2]);
 int audiobookshelf_items(const char *library_id, int page, audiobookshelf_item_t *out, int max, int *total_out);
 
 // ---------------------------------------------------------------------------
@@ -254,12 +306,8 @@ int audiobookshelf_browse(const abs_browse_query_t *query, audiobookshelf_item_t
 int audiobookshelf_search_ex(const char *library_id, const char *query,
 							 audiobookshelf_item_t *out, int max, bool *has_more);
 
-// Legacy search entry point: identical wire behavior to 0.6.0 M1 (request
-// limit = min(max, ABS_PAGE_LIMIT), no has_more). Superseded by
-// audiobookshelf_search_ex() -- the GUI now uses the §10.1 entry points -- and
-// kept as the M1 wire pin for the browse tests. Library-scoped (§10.1),
-// whatever the old "server-wide" wording said; at most max matches (no server
-// search pagination).
+// Legacy library search: min(max, ABS_PAGE_LIMIT) results, no pagination
+// or has_more. The GUI uses audiobookshelf_search_ex() instead.
 int audiobookshelf_search(const char *library_id, const char *query, audiobookshelf_item_t *out, int max);
 // Caller owns the allocated, alphabetically sorted filter list.
 int audiobookshelf_groups(const char *library_id, bool series, audiobookshelf_library_t **out);
@@ -321,7 +369,7 @@ bool audiobookshelf_download(const audiobookshelf_book_t *book, const char *sd_r
 // a FINALIZING job adopted after a crash reconciles from the card instead —
 // a valid manifest completes offline, an incomplete one retries finalization
 // only. The acknowledgement reset (§8.2 step 8) resets book sync state
-// (audiobookdb_abs_reset); episodes are the podcast wave's refusal.
+// (audiobookdb_abs_reset); episodes keep their canonical checkpoint.
 // ---------------------------------------------------------------------------
 const abs_download_ops_t *audiobookshelf_queue_media_ops(void);
 
@@ -393,6 +441,8 @@ typedef enum {
 
 // Cached snapshot only: no file/database/network I/O on the UI thread.
 audiobookshelf_sync_status_t audiobookshelf_sync_status(const char *file);
+// Best-effort pull for a linked local book before opening its decoder. Blocks.
+void audiobookshelf_book_refresh_position(const char *book, const char *file);
 // Notification only; never enables Wi-Fi or waits for an upload.
 void audiobookshelf_network_changed(void);
 

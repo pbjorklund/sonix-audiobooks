@@ -293,21 +293,37 @@ const char *metadata_shown_artist(const song_metadata_t *m) {
 	return m->album_artist;
 }
 
+// Read the identifier, never follow or retain a URL supplied by the card.
+static long tidal_url_id(const char *value, size_t len) {
+	const char prefix[] = "https://tidal.com/browse/track/";
+	size_t pos = sizeof(prefix) - 1;
+	if (len < pos || strncasecmp(value, prefix, pos)) return 0;
+	if (len == pos || value[pos] == '0') return -1;
+	long id = 0;
+	for (; pos < len; pos++) {
+		int digit = value[pos] - '0';
+		if (digit < 0 || digit > 9 || id > (INT32_MAX - digit) / 10) return -1;
+		id = id * 10 + digit;
+	}
+	return id;
+}
+
+static int comment_number(const char *value, size_t len) {
+	char number[16] = {0};
+	memcpy(number, value, len < sizeof(number) ? len : sizeof(number) - 1);
+	return (int)strtol(number, NULL, 10);
+}
+
 static void apply_vorbis_comment(song_metadata_t *out, const char *comment, size_t len) {
 	const char *eq = memchr(comment, '=', len);
-	if (!eq)
-		return;
-
+	if (!eq) return;
 	size_t key_len = (size_t)(eq - comment);
 	size_t value_len = len - key_len - 1;
 	const char *value = eq + 1;
 
 	char key[32];
-	if (key_len >= sizeof(key))
-		return;
-	for (size_t i = 0; i < key_len; i++) {
-		key[i] = (char)toupper((unsigned char)comment[i]);
-	}
+	if (key_len >= sizeof(key)) return;
+	for (size_t i = 0; i < key_len; i++) key[i] = (char)toupper((unsigned char)comment[i]);
 	key[key_len] = '\0';
 
 	if (strcmp(key, "LYRICS") == 0 || strcmp(key, "UNSYNCEDLYRICS") == 0 || strcmp(key, "UNSYNCED LYRICS") == 0 ||
@@ -321,28 +337,28 @@ static void apply_vorbis_comment(song_metadata_t *out, const char *comment, size
 		return;
 	}
 
-	if (strcmp(key, "DESCRIPTION") == 0 || strcmp(key, "SUMMARY") == 0) {
-		description_offer(value, value_len, 3);
-		return;
-	}
-	if (strcmp(key, "COMMENT") == 0) {
-		description_offer(value, value_len, 1);
+	if (!strcmp(key, "DESCRIPTION") || !strcmp(key, "SUMMARY") || !strcmp(key, "COMMENT")) {
+		description_offer(value, value_len, !strcmp(key, "COMMENT") ? 1 : 3);
 		return;
 	}
 
-	// A repeated ARTIST or GENRE comment is another value of the same tag.
-	if (strcmp(key, "ARTIST") == 0) {
+	// A repeated ARTIST or GENRE comment adds a value instead of replacing it.
+	if (!strcmp(key, "ARTIST")) {
 		append_value(out->artist, sizeof(out->artist), value, value_len);
 		return;
 	}
-	if (strcmp(key, "GENRE") == 0) {
+	if (!strcmp(key, "GENRE")) {
 		append_value(out->genre, sizeof(out->genre), value, value_len);
 		return;
 	}
 
 	char *dst = NULL;
 	size_t dst_size = 0;
-	if (strcmp(key, "TITLE") == 0) {
+	if (key_len == 3 && !strcmp(key, "URL")) {
+		long id = tidal_url_id(value, value_len);
+		if (id) out->tidal_track_id = !out->tidal_track_id || out->tidal_track_id == id ? id : -1;
+		return;
+	} else if (strcmp(key, "TITLE") == 0) {
 		dst = out->title;
 		dst_size = sizeof(out->title);
 	} else if (strcmp(key, "ALBUMARTIST") == 0 || strcmp(key, "ALBUM ARTIST") == 0 || strcmp(key, "ALBUM_ARTIST") == 0) {
@@ -351,31 +367,14 @@ static void apply_vorbis_comment(song_metadata_t *out, const char *comment, size
 	} else if (strcmp(key, "ALBUM") == 0) {
 		dst = out->album;
 		dst_size = sizeof(out->album);
-	} else if (strcmp(key, "TRACKNUMBER") == 0 || (strcmp(key, "TRACK") == 0 && out->track_number == 0)) {
-		// TRACK is what a few taggers write instead; TRACKNUMBER wins when a
-		// file has both.
-		char num_buf[16];
-		size_t n = value_len < sizeof(num_buf) - 1 ? value_len : sizeof(num_buf) - 1;
-		memcpy(num_buf, value, n);
-		num_buf[n] = '\0';
-		out->track_number = (int)strtol(num_buf, NULL, 10);
+	} else if (strcmp(key, "TRACKNUMBER") == 0 || (strcmp(key, "TRACK") == 0 && !out->track_number)) {
+		out->track_number = comment_number(value, value_len);
 		return;
 	} else if (strcmp(key, "DISCNUMBER") == 0 || strcmp(key, "DISC") == 0) {
-		// DISC is what some older taggers write instead; both carry "2" or
-		// "2/3", and strtol stops at the slash either way.
-		char num_buf[16];
-		size_t n = value_len < sizeof(num_buf) - 1 ? value_len : sizeof(num_buf) - 1;
-		memcpy(num_buf, value, n);
-		num_buf[n] = '\0';
-		out->disc_number = (int)strtol(num_buf, NULL, 10);
+		out->disc_number = comment_number(value, value_len); // "2/3" means disc 2
 		return;
-	} else if (strcmp(key, "DATE") == 0 || (strcmp(key, "YEAR") == 0 && out->year == 0)) {
-		// YEAR, likewise, only where there is no DATE.
-		char num_buf[16];
-		size_t n = value_len < sizeof(num_buf) - 1 ? value_len : sizeof(num_buf) - 1;
-		memcpy(num_buf, value, n);
-		num_buf[n] = '\0';
-		out->year = (int)strtol(num_buf, NULL, 10);
+	} else if (strcmp(key, "DATE") == 0 || (strcmp(key, "YEAR") == 0 && !out->year)) {
+		out->year = comment_number(value, value_len);
 		return;
 	} else if (strncmp(key, "REPLAYGAIN_", 11) == 0) {
 		replaygain_field(out, key, value, value_len);
@@ -2242,19 +2241,8 @@ static void read_ape_metadata(const char *filepath, song_metadata_t *out) {
 // ---------------------------------------------------------------------------
 // Sidecar files
 //
-// A track downloaded from a streaming service can arrive with no tags at all:
-// Qobuz FLACs are often bare. What the file does not say the API does, and the
-// downloader writes it alongside, in "<file>.tags":
-//
-//     title=...
-//     artist=...
-//     album=...
-//     track=3
-//
-// It is read after the real tags and overrides whatever they said (see the
-// note in read_sidecar_tags). The same function then serves the player, the
-// details page, the favourites and the library scan without any of them
-// knowing that streaming exists.
+// Streaming files may have no embedded tags. The downloader's <file>.tags
+// overrides embedded fields for playback, favourites and the library scan.
 // ---------------------------------------------------------------------------
 
 static void read_sidecar_tags(const char *filepath, song_metadata_t *out) {

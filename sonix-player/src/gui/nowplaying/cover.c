@@ -2195,7 +2195,8 @@ static void thumb_picture_key(char *out, size_t out_size, const char id[SHA256_H
 // shrunk to `size`. The smallest one that is still big enough is taken. A few
 // milliseconds against a decode, which for a large progressive JPEG is over a
 // second on this processor.
-static void thumb_picture_prune(void); // defined with the store hook, below
+static void prune_variants(const char *pattern, int keep);
+#define thumb_picture_prune() prune_variants("p2-*", THUMB_PICTURE_MAX_ROWS)
 
 static bool thumb_shrink_cached(const char id[SHA256_HEX_LEN], int size, cover_image_t *out) {
 	char from[80], to[80];
@@ -2262,20 +2263,17 @@ static bool thumb_picture_lookup(void *ctx, const albumart_t *art, cover_image_t
 	return false;
 }
 
-// The store only ever follows a successful, non-faulted decode (the source
-// walk above calls it), and keeps the picture table bounded while it is at
-// it. Every failure in the prune is ignored: a cache I/O failure may cost a
-// decode, never playback or browsing.
-static void thumb_picture_prune(void) {
+// Drop the oldest variants within this key namespace only.
+static void prune_variants(const char *pattern, int keep) {
 	pthread_mutex_lock(&thumb_db_lock);
 	if (thumb_db) {
 		sqlite3_stmt *stmt = NULL;
 		if (sqlite3_prepare_v2(thumb_db,
-							   "DELETE FROM thumbs WHERE key >= 'p2-' AND key < 'p2.' AND rowid IN"
-							   " (SELECT rowid FROM thumbs WHERE key >= 'p2-' AND key < 'p2.'"
+							   "DELETE FROM thumbs WHERE rowid IN (SELECT rowid FROM thumbs WHERE key GLOB ?2"
 							   " ORDER BY rowid DESC LIMIT -1 OFFSET ?1)",
 							   -1, &stmt, NULL) == SQLITE_OK) {
-			sqlite3_bind_int(stmt, 1, THUMB_PICTURE_MAX_ROWS);
+			sqlite3_bind_int(stmt, 1, keep);
+			sqlite3_bind_text(stmt, 2, pattern, -1, SQLITE_STATIC);
 			sqlite3_step(stmt); // a failure here only costs a future re-decode
 			sqlite3_finalize(stmt);
 		}
@@ -2291,16 +2289,26 @@ static void thumb_picture_store(void *ctx, const cover_image_t *outs) {
 	}
 }
 
-// A track's thumbnail, decoded at most once per picture.
-//
-// The file keys are per path, so the dozen tracks of an album that all carry
-// the same embedded cover would otherwise be a dozen decodes the first time
-// the album is opened -- seconds each for a large progressive JPEG, which
-// TJpgDec cannot scale and stb_image decodes whole. So each candidate's bytes
-// are identified by their full digest before they are decoded, and a
-// thumbnail already made from the same picture at the same size is taken
-// instead. A picture key is only written for the bytes an image was actually
-// built from, so the answer is the one the decode would have given.
+bool cover_list_thumbnail(const char *path, int size, cover_image_t *out) {
+	if (size > THUMB_DISK_MAX_SIZE) return cover_load_image_file(path, size, size, COVER_FIT_COVER, out);
+	char key[32]; bool found = false;
+	snprintf(key, sizeof(key), "square1:%016llx", (unsigned long long)thumb_hash(path, size, false));
+	if (thumb_db_load(key, out, &found) && found) return true;
+	if (!cover_load_image_file(path, size, size, COVER_FIT_COVER, out)) return false;
+	thumb_db_store(key, out, true);
+	prune_variants("square1:*", 512);
+	return true;
+}
+
+bool cover_cached_tidal_thumbnail(const char *key, cover_image_t *out) {
+	bool found = false;
+	return thumb_db_load(key, out, &found) && found;
+}
+void cover_store_tidal_thumbnail(const char *key, const cover_image_t *image) {
+	thumb_db_store(key, image, true);
+	prune_variants("tidal1:*", 512);
+}
+void cover_clear_list_thumbnails(void) { prune_variants("square1:*", 0); }
 static cover_build_t thumb_build_track(const char *path, int size, cover_image_t *out) {
 	image_request_t req = {.w = size, .h = size, .fit = COVER_FIT_CONTAIN, .backdrop = false};
 	if (size > THUMB_DISK_MAX_SIZE) {
@@ -2337,12 +2345,7 @@ bool cover_thumb_cached(const char *path, int size, cover_image_t *out) {
 bool cover_thumb_load(const char *path, bool is_dir, int size, cover_image_t *out) {
 	memset(out, 0, sizeof(*out));
 
-	// A track answers for itself: its embedded art, or a cover file next to it.
-	// Asking the folder first -- the "an album shares one picture" shortcut --
-	// breaks as soon as a folder holds tracks from different albums, since every
-	// row below the first would show the first track's cover. The per-file disk
-	// cache keeps the cost at one decode per file, ever, and tracks that carry
-	// the same picture share one decode (thumb_build_track).
+	// Key on the track, not its folder: adjacent files can have different artwork.
 
 	char key[32];
 	bool cacheable = thumb_key(key, sizeof(key), path, size, is_dir);
@@ -2358,14 +2361,7 @@ bool cover_thumb_load(const char *path, bool is_dir, int size, cover_image_t *ou
 
 	cover_build_t built = thumb_load_uncached(path, is_dir, size, out);
 
-	// "There is no artwork here" is worth storing too: a folder without any is
-	// otherwise rescanned from scratch every time it scrolls past.
-	//
-	// A refused or failed decode is not stored. The decode budget is a quarter
-	// of the memory free at that instant, so the same file can be refused now
-	// and decode fine a minute later -- and the key is built from the file's own
-	// size and mtime, so nothing would ever invalidate the entry. Storing a
-	// failure would leave that track without a cover for good.
+	// Cache genuine absence but not a decode refused under temporary memory pressure.
 	if (cacheable && built != COVER_BUILD_FAILED) {
 		thumb_db_store(key, out, built == COVER_BUILD_OK);
 	}

@@ -46,6 +46,7 @@
 #include "src/gui/library/imageview.h"
 #include "src/gui/library/textview.h"
 #include "src/gui/shell/morepage.h"
+#include "src/gui/streaming/downloadqueue.h"
 #include "src/gui/shell/popover.h"
 #include "src/gui/nowplaying/trackmenu.h"
 #include "src/gui/library/music.h"
@@ -503,11 +504,10 @@ static void modal_init(gui_config_t *cfg) {
 
 static void key_async_cb(void *user_data) {
 	gui_key_t key = (gui_key_t)(uintptr_t)user_data;
+	bool seek_podcast = key == GUI_KEY_NEXT_SEEK_PODCAST || key == GUI_KEY_PREV_SEEK_PODCAST;
+	if (seek_podcast) key = key == GUI_KEY_NEXT_SEEK_PODCAST ? GUI_KEY_NEXT : GUI_KEY_PREV;
 
-	// The side keys act on the local transport, and there are states in which
-	// that transport is not what the device is doing. Pressing them then does
-	// not do nothing -- it starts a local track underneath whatever is actually
-	// going on, which is worse than nothing.
+	// Do not start local playback while another mode owns the output.
 	if (usbdac_is_active() || wifitransfer_running()) {
 		return;
 	}
@@ -516,11 +516,7 @@ static void key_async_cb(void *user_data) {
 		return;
 	}
 
-	// Receiver mode is the exception, and the only one: the press still means
-	// what it says, it just has somewhere else to go. The music is on the phone
-	// at the other end, so the key is sent there over AVRCP -- which is exactly
-	// what a pair of headphones does with its own buttons, and this device is
-	// the headphones now.
+	// In Bluetooth receiver mode, forward the standard key to the source.
 	switch (key) {
 	case GUI_KEY_PLAY_PAUSE:
 		if (btreceiver_key(BTRECEIVER_PLAY_PAUSE)) {
@@ -537,7 +533,10 @@ static void key_async_cb(void *user_data) {
 			return;
 		}
 		break;
+	default:
+		return;
 	}
+	if (seek_podcast && player_key_seek_podcast(key == GUI_KEY_NEXT)) return;
 
 	switch (key) {
 	case GUI_KEY_PLAY_PAUSE:
@@ -549,14 +548,12 @@ static void key_async_cb(void *user_data) {
 	case GUI_KEY_PREV:
 		player_key_prev();
 		break;
+	default:
+		break;
 	}
 }
 
-// gui_post, not lv_async_call: this arrives from the AVRCP reader thread that
-// system.c starts for a connected Bluetooth remote. lv_async_call appends to
-// the timer list the GUI thread is walking, unlocked -- see the bridge at the
-// top of this file. The same list carries the player's progress timer, the one
-// that advances the queue when a track ends.
+// Button threads must post to the GUI thread rather than touching LVGL.
 void gui_notify_key(gui_key_t key) { gui_post(key_async_cb, (void *)(uintptr_t)key); }
 
 static void volume_async_cb(void *user_data) {
@@ -653,8 +650,6 @@ void gui_init(gui_config_t *cfg) {
 	// the screensaver, which is why they live on the system layer.
 	corners_init(cfg);
 
-	main_menu_init(cfg);
-
 	music_init(cfg);
 	coverflow_init(cfg);
 
@@ -672,9 +667,7 @@ void gui_init(gui_config_t *cfg) {
 	btsettings_init(cfg);
 	wireless_init(cfg);
 
-	// streaming section: three services that are not implemented yet, so the
-	// page exists and is walkable but its tiles say so when tapped.
-	// radio before the section, so its tile has somewhere to point.
+	// Radio exists before the Streaming grid binds its tile.
 	radiopage_init(cfg);
 	dacpage_init(cfg);
 	// After dacpage: the More section points at its pages.
@@ -683,10 +676,8 @@ void gui_init(gui_config_t *cfg) {
 	gearboypage_init(cfg);
 	flappybird_init(cfg);
 	metronomepage_init(cfg);
-	// before morepage: the books tile opens the shelf, and the shelf opens the
-	// reader.
+	// More opens the shelf, which opens the reader.
 	ebookreader_init(cfg);
-	// before ebookpage: its corner button opens the bookmarks
 	ebookmarkspage_init(cfg);
 	ebooksettings_init(cfg); // likewise: the other corner button opens this
 	ebookpage_init(cfg);
@@ -695,6 +686,8 @@ void gui_init(gui_config_t *cfg) {
 	imageview_init(cfg); // likewise, for a picture
 	filespage_init(cfg);
 	streaming_init(cfg);
+	downloadqueue_init(cfg);
+	main_menu_init(cfg);
 
 	player_init(cfg);
 

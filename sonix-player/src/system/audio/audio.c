@@ -6,15 +6,19 @@
 #include "src/system/decode/sndfile.h"
 #include "src/system/audio/replaygain.h"
 #include "src/system/audio/speed.h"
+#include "src/system/audio/singleear.h"
 #include "src/system/audio/swvolume.h"
 #include "src/system/audio/eq.h"
 #include "src/system/audio/decimate.h"
 #include "src/system/core/config.h"
 #include "src/system/device/power.h"
 #include "src/system/core/utils.h"
+#include "src/system/streaming/abs_history.h"
+#include "src/system/streaming/abs_episode_stream.h"
 
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,6 +60,28 @@ static void host_pace(snd_pcm_sframes_t frames, int rate) {
 #else
 #define host_pace(frames, rate) ((void)0)
 #endif
+
+static void history_sample(abs_history_capture_t *history, snd_pcm_t *pcm, int rate) {
+	snd_pcm_sframes_t queued;
+	if (history->session.id[0] && pcm && rate > 0 &&
+		snd_pcm_delay(pcm, &queued) == 0 && queued >= 0) {
+		double rendered = history->submitted - (double)queued / rate;
+		if (rendered > history->rendered) history->rendered = rendered;
+	}
+}
+
+// Credit output time, not source position (which includes seeks and speed).
+static void history_output(abs_history_capture_t *history, bool *checked, const char *file,
+						   snd_pcm_t *pcm, snd_pcm_sframes_t written, int rate) {
+	if (written <= 0 || rate <= 0) return;
+	if (!*checked) {
+		audiobookshelf_history_begin(history, file);
+		*checked = true;
+	}
+	if (!history->session.id[0] || history->session.ended_ms) return;
+	history->submitted += (double)written / rate;
+	history_sample(history, pcm, rate);
+}
 
 // Stops a stream for a pause, and says how many bytes of already-decoded audio
 // were thrown away with it.
@@ -448,6 +474,11 @@ bool audio_output_is_bluetooth(void) { return output_is_bluetooth(); }
 
 static volatile bool fade_enabled;
 static volatile int fade_secs = 3;
+static atomic_int sleep_gain_q10 = 1024;
+
+void audio_set_sleep_gain(int gain_q10) {
+	atomic_store_explicit(&sleep_gain_q10, gain_q10, memory_order_relaxed);
+}
 
 // Bit-perfect (audio_set_bit_perfect): the samples reach the output as the
 // decoder made them, with no effect and no fade. Read at every buffer, so a
@@ -455,8 +486,8 @@ static volatile int fade_secs = 3;
 // a codec of its own whatever is sent to it.
 //
 // Despite the name it is an effects bypass, not an end-to-end guarantee: the
-// path before this guard (time-stretch, USB software volume) and the ALSA
-// rate/depth fallback behind it are untouched. Do not present the feature as
+// path before this guard (time-stretch, USB software volume), the explicit
+// sleep fade, and the ALSA rate/depth fallback are untouched. Do not present the feature as
 // bit-identical end to end.
 static volatile bool bit_perfect;
 
@@ -2354,8 +2385,40 @@ static int pcm_wait_or_wake(snd_pcm_t *pcm, int timeout_ms) {
 	return (revents & POLLOUT) ? 1 : 0;
 }
 
+// Keep a stereo PCM open for mono sources on the R1, so cycling ears does
+// not reopen the output or seek. Bit-perfect mode keeps the source layout.
+static int pcm_channels(int channels, bool passthrough) {
+#ifndef HOST_BUILD
+	if (!passthrough && channels == 1 && !pure_now()) return 2;
+#else
+	(void)passthrough;
+#endif
+	return channels;
+}
+
+static void *singleear_output(const void *buf, int frames, int channels, int output_channels, int bits,
+		 singleear_mode_t mode) {
+	static void *mono_buffer;
+	static size_t capacity;
+	if (output_channels != 2 || (channels == 2 && mode == SINGLEEAR_STEREO)) return (void *)buf;
+	void *out = (void *)buf;
+	if (channels == 1) {
+		size_t bytes = (size_t)frames * 2 * (bits / 8);
+		if (bytes > capacity) {
+			void *grown = realloc(mono_buffer, bytes);
+			if (!grown) return NULL;
+			mono_buffer = grown;
+			capacity = bytes;
+		}
+		out = mono_buffer;
+	}
+	if (bits == 32) singleear_s32(mode, buf, out, frames, channels);
+	else singleear_s16(mode, buf, out, frames, channels);
+	return out;
+}
+
 static snd_pcm_sframes_t pcm_write_recover(snd_pcm_t **pcm, const void *buf, snd_pcm_uframes_t frames, int channels,
-										   int rate, int bits, snd_pcm_uframes_t *period) {
+										   int rate, int bits, snd_pcm_uframes_t *period, abs_history_capture_t *history) {
 	for (int attempt = 0; attempt < 8; attempt++) {
 		if (!*pcm) {
 			return -EIO; // a previous recovery closed it and could not get it back
@@ -2409,6 +2472,7 @@ static snd_pcm_sframes_t pcm_write_recover(snd_pcm_t **pcm, const void *buf, snd
 			return written;
 		}
 
+		history->submitted = history->rendered;
 		write_recoveries++;
 		fprintf(stderr, "audio[%ld]: write error: %s (recovery %d)\n", log_ms(), snd_strerror((int)written),
 				attempt + 1);
@@ -2694,12 +2758,13 @@ static void play_wav_file(const char *filepath) {
 	// The previous track's PCM when it stayed open and suits this one, as on
 	// the decoded path.
 	snd_pcm_uframes_t period_size;
-	snd_pcm_t *pcm_handle = gapless_take(info.channels, info.sample_rate, info.out_bits, &period_size);
+	int output_channels = pcm_channels(info.channels, false);
+	snd_pcm_t *pcm_handle = gapless_take(output_channels, info.sample_rate, info.out_bits, &period_size);
 	playback_follow(pcm_handle);
 	if (pcm_handle) {
 		pcm_device_open = true;
 	} else {
-		pcm_handle = open_pcm_device(info.channels, info.sample_rate, info.out_bits, &period_size);
+		pcm_handle = open_pcm_device(output_channels, info.sample_rate, info.out_bits, &period_size);
 	}
 	if (!pcm_handle) {
 		fclose(f);
@@ -2746,6 +2811,8 @@ static void play_wav_file(const char *filepath) {
 	// progress_current_secs negative and also decides whether a track finished
 	// or was cut short (cut_short, below), so the queue would advance on its
 	// own mid-book.
+	abs_history_capture_t history = {0};
+	bool history_checked = false;
 	int64_t bytes_played = 0;
 	int64_t read_pos = 0; // bytes of the data chunk already read, ahead of bytes_played by what is queued
 	bool is_paused = false;
@@ -2791,6 +2858,7 @@ static void play_wav_file(const char *filepath) {
 				bt_seek_probe_arm(pcm_handle);
 			}
 
+			history.submitted = history.rendered;
 			bytes_played = target_byte_pos;
 			pthread_mutex_lock(&audio_mutex);
 			progress_current_secs = (double)bytes_played / bytes_per_sec;
@@ -2806,7 +2874,9 @@ static void play_wav_file(const char *filepath) {
 			pthread_mutex_unlock(&audio_mutex);
 
 			if (entering) {
+				history_sample(&history, pcm_handle, info.sample_rate);
 				int64_t rewind_bytes = pause_stop_stream(pcm_handle, src_frame_bytes);
+				history.submitted = history.rendered;
 				if (rewind_bytes > 0) {
 					// What was still in the buffer was never heard: wind the
 					// file back over it so resuming picks up where the sound
@@ -2822,6 +2892,11 @@ static void play_wav_file(const char *filepath) {
 					progress_current_secs = (double)bytes_played / bytes_per_sec;
 					pthread_mutex_unlock(&audio_mutex);
 				}
+			}
+
+			if (history.session.id[0]) {
+				audiobookshelf_history_finish(&history, (double)bytes_played / bytes_per_sec);
+				if (!history.session.id[0]) history_checked = false;
 			}
 
 			// Straight out of a system suspend the device is left SUSPENDED
@@ -2898,7 +2973,7 @@ static void play_wav_file(const char *filepath) {
 					// again. The file is already positioned where the sound
 					// stopped, so nothing else has to move.
 					snd_pcm_uframes_t new_period = period_size;
-					pcm_handle = open_pcm_device(info.channels, info.sample_rate, info.out_bits, &new_period);
+					pcm_handle = open_pcm_device(output_channels, info.sample_rate, info.out_bits, &new_period);
 					if (!pcm_handle) {
 						fprintf(stderr, "Audio: cannot reopen the device after a pause\n");
 						audio_command = AUDIO_CMD_STOP;
@@ -2951,7 +3026,9 @@ static void play_wav_file(const char *filepath) {
 			int now_route = alsa_output_key();
 			if (now_route != track_route) {
 				track_route = now_route;
-				if (!pcm_reroute(&pcm_handle, info.channels, info.sample_rate, info.out_bits,
+				history_sample(&history, pcm_handle, info.sample_rate);
+				history.submitted = history.rendered;
+				if (!pcm_reroute(&pcm_handle, output_channels, info.sample_rate, info.out_bits,
 								 &period_size)) {
 					fprintf(stderr, "Audio: reroute failed\n");
 					pthread_mutex_lock(&audio_mutex);
@@ -2976,6 +3053,7 @@ static void play_wav_file(const char *filepath) {
 		read_bytes -= read_bytes % (size_t)src_frame_bytes;
 		read_pos += (int64_t)read_bytes;
 		int frames_read = (int)(read_bytes / (size_t)src_frame_bytes);
+		singleear_mode_t ear = pure_now() ? SINGLEEAR_STEREO : singleear_get();
 		if (frames_read > 0) {
 			if (raw) {
 				wav_convert(&info, raw, buffer, (size_t)frames_read);
@@ -2991,15 +3069,19 @@ static void play_wav_file(const char *filepath) {
 				// tone shaping left it and widening that.
 				soundfield_process((short *)buffer, frames_read, info.channels);
 				crossfeed_process((short *)buffer, frames_read, info.channels, info.sample_rate);
-				mono_process((short *)buffer, frames_read, info.channels);
-				balance_process((short *)buffer, frames_read, info.channels);
+				if (ear == SINGLEEAR_STEREO) {
+					mono_process((short *)buffer, frames_read, info.channels);
+					balance_process((short *)buffer, frames_read, info.channels);
+				}
 			} else {
 				replaygain_process_s32((int32_t *)buffer, frames_read, info.channels);
 				eq_process_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
 				soundfield_process_s32((int32_t *)buffer, frames_read, info.channels);
 				crossfeed_process_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
-				mono_process_s32((int32_t *)buffer, frames_read, info.channels);
-				balance_process_s32((int32_t *)buffer, frames_read, info.channels);
+				if (ear == SINGLEEAR_STEREO) {
+					mono_process_s32((int32_t *)buffer, frames_read, info.channels);
+					balance_process_s32((int32_t *)buffer, frames_read, info.channels);
+				}
 			}
 		}
 		if (frames_read <= 0) {
@@ -3038,8 +3120,12 @@ static void play_wav_file(const char *filepath) {
 		}
 
 		snd_pcm_uframes_t frames_to_write = (snd_pcm_uframes_t)frames_read;
+		int gain = atomic_load_explicit(&sleep_gain_q10, memory_order_relaxed);
 		if (fade_enabled && !pure_now()) {
-			int gain = fade_gain_q10((double)bytes_played / bytes_per_sec, (double)info.data_size / bytes_per_sec);
+			gain = gain * fade_gain_q10((double)bytes_played / bytes_per_sec,
+				(double)info.data_size / bytes_per_sec) / 1024;
+		}
+		if (gain < 1024) {
 			int samples = (int)frames_to_write * info.channels;
 			if (info.out_bits == 32) {
 				fade_apply_s32((int32_t *)buffer, samples, gain);
@@ -3061,8 +3147,9 @@ static void play_wav_file(const char *filepath) {
 		}
 
 		health_lap(&health, STAGE_EFFECTS);
-		snd_pcm_sframes_t written = pcm_write_recover(&pcm_handle, buffer, frames_to_write, info.channels,
-													  info.sample_rate, info.out_bits, &period_size);
+		void *output = singleear_output(buffer, frames_read, info.channels, output_channels, info.out_bits, ear);
+		snd_pcm_sframes_t written = output ? pcm_write_recover(&pcm_handle, output, frames_to_write, output_channels,
+			info.sample_rate, info.out_bits, &period_size, &history) : -ENOMEM;
 		health_lap(&health, STAGE_WRITE);
 
 		if (written == -EINTR) {
@@ -3086,6 +3173,7 @@ static void play_wav_file(const char *filepath) {
 		bytes_played += (int64_t)written * src_frame_bytes;
 		health_tick(&health, info.sample_rate, info.sample_rate, info.bits_per_sample);
 		host_pace(written, info.sample_rate);
+		history_output(&history, &history_checked, filepath, pcm_handle, written, info.sample_rate);
 		pthread_mutex_lock(&audio_mutex);
 		report_position((double)bytes_played / bytes_per_sec);
 		pthread_mutex_unlock(&audio_mutex);
@@ -3095,11 +3183,13 @@ static void play_wav_file(const char *filepath) {
 	mark_stopped_unless_replaced();
 	pthread_mutex_unlock(&audio_mutex);
 
+	audiobookshelf_history_finish(&history, (double)bytes_played / bytes_per_sec);
+
 	// Gapless, on the same conditions as the decoded path.
 	bool keep_open = pcm_handle && gapless_enabled && played_to_the_end && !is_paused &&
 					 (!pcm_is_bluetooth(pcm_handle) || bt_hold_usable(pcm_handle));
 	if (keep_open) {
-		gapless_hold(pcm_handle, info.channels, info.sample_rate, info.out_bits, period_size);
+		gapless_hold(pcm_handle, output_channels, info.sample_rate, info.out_bits, period_size);
 		pcm_handle = NULL;
 	}
 
@@ -3170,6 +3260,20 @@ static int bluetooth_decimation(int sample_rate, int channels, int out_bits, boo
 	}
 	unsigned sink_rate = bluetooth_sink_rate();
 	return sink_rate ? decimate_factor_for(sample_rate, (int)sink_rate) : 1;
+}
+
+static decoder_t *open_episode_copy(const char *source, const decoder_t *playing,
+	decode_format_t format, uint64_t frame, char *path, size_t cap) {
+	if (!abs_episode_playback_local(source, path, cap)) return NULL;
+	decoder_t *local = decoder_open(path, format);
+	if (!local) return NULL;
+	if (decoder_sample_rate(local) != decoder_sample_rate(playing) ||
+		decoder_channels(local) != decoder_channels(playing) || decoder_source_bits(local) != decoder_source_bits(playing) ||
+		frame >= decoder_total_pcm_frames(local) || !decoder_seek_to_frame(local, frame)) {
+		decoder_close(local);
+		return NULL;
+	}
+	return local;
 }
 
 static void play_decoded_file(const char *filepath, decode_format_t format) {
@@ -3296,12 +3400,13 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// The previous track's PCM, if it stayed open and suits this one too: that
 	// is the whole of gapless. Never for DoP -- see the comment above
 	// gapless_release().
-	snd_pcm_t *pcm_handle = passthrough ? NULL : gapless_take(channels, out_rate, out_bits, &period_size);
+	int output_channels = pcm_channels(channels, passthrough);
+	snd_pcm_t *pcm_handle = passthrough ? NULL : gapless_take(output_channels, out_rate, out_bits, &period_size);
 	playback_follow(pcm_handle);
 	if (pcm_handle) {
 		pcm_device_open = true;
 	} else {
-		pcm_handle = open_pcm_device(channels, out_rate, out_bits, &period_size);
+		pcm_handle = open_pcm_device(output_channels, out_rate, out_bits, &period_size);
 	}
 	if (!pcm_handle && out_bits == 32 && !passthrough && last_open_err == -ENOMEM) {
 		// Not the device refusing S32: the driver found no memory even for the
@@ -3318,7 +3423,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		// The decimator is S32 only.
 		decim_factor = 1;
 		out_rate = sample_rate;
-		pcm_handle = open_pcm_device(channels, sample_rate, out_bits, &period_size);
+		pcm_handle = open_pcm_device(output_channels, sample_rate, out_bits, &period_size);
 	}
 	if (!pcm_handle && passthrough) {
 		// DSD256 asks the card for 705.6 kHz, which an output that is not this
@@ -3366,11 +3471,15 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// progress_current_secs negative and also decides whether a track finished
 	// or was cut short (cut_short, below), so the queue would advance on its
 	// own mid-book.
+	abs_history_capture_t history = {0};
+	bool history_checked = false;
 	int64_t bytes_played = 0;
 	bool is_paused = false;
 	bool played_to_the_end = false;
 	int route_check = 0;
 	int track_route = alsa_output_key(); // the output auto_set_output just applied
+	bool seek_local_copy = !passthrough && abs_episode_stream_owns(filepath);
+	long local_probe_ms = 0;
 
 	// The time stretcher. Only on the 16-bit path: what it is for is
 	// audiobooks, which are AAC and so always 16-bit, and a hi-res FLAC has no
@@ -3483,6 +3592,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				bt_seek_probe_arm(pcm_handle);
 			}
 
+			history.submitted = history.rendered;
 			bytes_played = (int64_t)(target_frame * frame_bytes);
 			pthread_mutex_lock(&audio_mutex);
 			progress_current_secs = (double)bytes_played / bytes_per_sec;
@@ -3498,7 +3608,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			pthread_mutex_unlock(&audio_mutex);
 
 			if (entering) {
+				history_sample(&history, pcm_handle, out_rate);
 				int64_t rewind_bytes = pause_stop_stream(pcm_handle, frame_bytes) * decim_factor;
+				history.submitted = history.rendered;
 				if (rewind_bytes > 0) {
 					// The frames still queued were never heard: put the decoder
 					// back over them so resuming carries on from where the
@@ -3517,6 +3629,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 						pthread_mutex_unlock(&audio_mutex);
 					}
 				}
+			}
+			if (history.session.id[0]) {
+				audiobookshelf_history_finish(&history, (double)bytes_played / bytes_per_sec);
+				if (!history.session.id[0]) history_checked = false;
 			}
 
 			pthread_mutex_lock(&audio_mutex);
@@ -3579,7 +3695,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				auto_set_output();
 				{
 					snd_pcm_uframes_t new_period = period_size;
-					pcm_handle = open_pcm_device(channels, out_rate, out_bits, &new_period);
+					pcm_handle = open_pcm_device(output_channels, out_rate, out_bits, &new_period);
 					if (!pcm_handle) {
 						fprintf(stderr, "Audio: cannot reopen the device after a pause\n");
 						audio_command = AUDIO_CMD_STOP;
@@ -3623,7 +3739,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			int now_route = alsa_output_key();
 			if (now_route != track_route) {
 				track_route = now_route;
-				if (!pcm_reroute(&pcm_handle, channels, out_rate, out_bits, &period_size)) {
+				history_sample(&history, pcm_handle, out_rate);
+				history.submitted = history.rendered;
+				if (!pcm_reroute(&pcm_handle, output_channels, out_rate, out_bits, &period_size)) {
 					fprintf(stderr, "Audio: reroute failed\n");
 					pthread_mutex_lock(&audio_mutex);
 					audio_command = AUDIO_CMD_STOP;
@@ -3631,6 +3749,24 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 					pthread_mutex_unlock(&audio_mutex);
 					break;
 				}
+			}
+		}
+
+		// Keep the current PCM, effects, clock and listening session. Only
+		// replace the decoder, at the first source frame not already fed in.
+		if (seek_local_copy && log_ms() >= local_probe_ms) {
+			local_probe_ms = log_ms() + 500;
+			char local[512];
+			uint64_t frame = (uint64_t)(bytes_played / frame_bytes) + speed_pending_input(stretch);
+			decoder_t *copy = open_episode_copy(filepath, dec, format, frame, local, sizeof(local));
+			if (copy) {
+				decoder_close(dec);
+				dec = copy;
+				fill_ctx.dec = copy;
+				seek_local_copy = false;
+				abs_episode_playback_did_switch(filepath, local);
+				fprintf(stderr, "audio[%ld]: continued Audiobookshelf episode from verified local audio at %.3f s\n",
+					log_ms(), (double)frame / sample_rate);
 			}
 		}
 
@@ -3654,6 +3790,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		// same at normal speed, and deliberately not at any other.
 		uint64_t frames_read;
 		uint64_t input_frames;
+		singleear_mode_t ear = passthrough || pure_now() ? SINGLEEAR_STEREO : singleear_get();
 		// Before the decode, as a seek or a resume this turn has just emptied
 		// the stream (see playback_follow).
 		playback_follow(pcm_handle);
@@ -3682,8 +3819,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				// image, this pulls it back inside the head, and balance stays
 				// the last word on what reaches each ear.
 				crossfeed_process_s32((int32_t *)buffer, (int)frames_read, channels, out_rate);
-				mono_process_s32((int32_t *)buffer, (int)frames_read, channels);
-				balance_process_s32((int32_t *)buffer, (int)frames_read, channels);
+				if (ear == SINGLEEAR_STEREO) {
+					mono_process_s32((int32_t *)buffer, (int)frames_read, channels);
+					balance_process_s32((int32_t *)buffer, (int)frames_read, channels);
+				}
 			}
 		} else {
 			pthread_mutex_lock(&audio_mutex);
@@ -3710,8 +3849,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				crossfeed_process((short *)buffer, (int)frames_read, channels, sample_rate);
 				// Last in the chain, after everything that could have changed
 				// the level: the balance is about what reaches each ear.
-				mono_process((short *)buffer, (int)frames_read, channels);
-				balance_process((short *)buffer, (int)frames_read, channels);
+				if (ear == SINGLEEAR_STEREO) {
+					mono_process((short *)buffer, (int)frames_read, channels);
+					balance_process((short *)buffer, (int)frames_read, channels);
+				}
 			}
 		}
 
@@ -3811,8 +3952,12 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		}
 
 		// The fade is a gain, so it is one more thing a DoP stream cannot have.
+		int gain = atomic_load_explicit(&sleep_gain_q10, memory_order_relaxed);
 		if (fade_enabled && !passthrough && !pure_now()) {
-			int gain = fade_gain_q10((double)bytes_played / bytes_per_sec, (double)total_frames / sample_rate);
+			gain = gain * fade_gain_q10((double)bytes_played / bytes_per_sec,
+				(double)total_frames / sample_rate) / 1024;
+		}
+		if (!passthrough && gain < 1024) {
 			int samples = (int)frames_read * channels;
 			if (out_bits == 32) {
 				fade_apply_s32((int32_t *)buffer, samples, gain);
@@ -3833,8 +3978,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		}
 
 		health_lap(&health, STAGE_EFFECTS);
-		snd_pcm_sframes_t written =
-			pcm_write_recover(&pcm_handle, buffer, frames_read, channels, out_rate, out_bits, &period_size);
+		void *output = singleear_output(buffer, (int)frames_read, channels, output_channels, out_bits, ear);
+		snd_pcm_sframes_t written = output ?
+			pcm_write_recover(&pcm_handle, output, frames_read, output_channels, out_rate, out_bits, &period_size, &history) : -ENOMEM;
 		health_lap(&health, STAGE_WRITE);
 
 		if (written == -EINTR) {
@@ -3867,6 +4013,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		}
 		health_tick(&health, sample_rate, out_rate, source_bits);
 		host_pace(written, out_rate);
+		history_output(&history, &history_checked, filepath, pcm_handle, written, out_rate);
 		pthread_mutex_lock(&audio_mutex);
 		report_position((double)bytes_played / bytes_per_sec);
 		pthread_mutex_unlock(&audio_mutex);
@@ -3875,6 +4022,8 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	pthread_mutex_lock(&audio_mutex);
 	mark_stopped_unless_replaced();
 	pthread_mutex_unlock(&audio_mutex);
+
+	audiobookshelf_history_finish(&history, (double)bytes_played / bytes_per_sec);
 
 	// The track ended on its own, gapless is on and nothing special happened:
 	// the PCM stays open with its queue inside and the next track appends to
@@ -3885,7 +4034,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	bool keep_open = pcm_handle && gapless_enabled && played_to_the_end && !is_paused && !passthrough &&
 					 (!pcm_is_bluetooth(pcm_handle) || bt_hold_usable(pcm_handle));
 	if (keep_open) {
-		gapless_hold(pcm_handle, channels, out_rate, out_bits, period_size);
+		gapless_hold(pcm_handle, output_channels, out_rate, out_bits, period_size);
 		pcm_handle = NULL;
 	}
 
@@ -4131,6 +4280,7 @@ int audio_play(const char *filepath) {
 	pthread_mutex_lock(&audio_mutex);
 	restart_fresh_pending = false; // an explicit play beats the armed restart
 	strncpy(current_filepath, filepath, sizeof(current_filepath) - 1);
+	audio_set_sleep_gain(1024);
 	play_request = true;
 	play_request_ms = log_ms();
 	write_fail_retry_used = false;
@@ -4176,6 +4326,7 @@ int audio_play_at(const char *filepath, double start_secs) {
 	play_request = true;
 	play_request_ms = log_ms();
 	write_fail_retry_used = false;
+	audio_set_sleep_gain(1024);
 	audio_command = AUDIO_CMD_PLAY;
 	playback_status = AUDIO_STATUS_PLAYING;
 	if (start_secs > 0) {
@@ -4378,6 +4529,7 @@ void audio_resume(void) {
 	printf("resuming\n");
 
 	pthread_mutex_lock(&audio_mutex);
+	audio_set_sleep_gain(1024);
 	audio_command = AUDIO_CMD_RESUME;
 
 	// Same reasoning as audio_pause(): the intent is the truth until the
@@ -4817,7 +4969,7 @@ static bool external_wait_room(long *last_progress_ms) {
 	return true;
 }
 
-int audio_external_write(const void *frames, int count) {
+static int external_write(const void *frames, int count, bool passthrough) {
 	pthread_mutex_lock(&external_lock);
 
 	if (!external_pcm || count <= 0) {
@@ -4837,10 +4989,31 @@ int audio_external_write(const void *frames, int count) {
 	long last_progress_ms = log_ms();
 	while (written < count) {
 		const void *chunk = (const char *)frames + (size_t)written * external_frame_bytes;
-		if (pcm_takes_s24(external_pcm, external_bits)) {
-			chunk = s24_from_s32(&external_s24, chunk, (size_t)(count - written) * (size_t)external_channels);
+		int n = count - written;
+		int gain = atomic_load_explicit(&sleep_gain_q10, memory_order_relaxed);
+		singleear_mode_t ear = !passthrough && !pure_now() && external_channels == 2 ? singleear_get() : SINGLEEAR_STEREO;
+		union { int32_t s32[512]; short s16[512]; } faded;
+		if (!passthrough && (gain < 1024 || ear != SINGLEEAR_STEREO) && (external_bits == 16 || external_bits == 32) &&
+			external_channels > 0 && external_channels <= 512) {
+			int cap = 512 / external_channels;
+			if (n > cap) n = cap;
+			int samples = n * external_channels;
+			if (external_bits == 32) {
+				memcpy(faded.s32, chunk, (size_t)n * external_frame_bytes);
+				if (gain < 1024) fade_apply_s32(faded.s32, samples, gain);
+				if (ear != SINGLEEAR_STEREO) singleear_s32(ear, faded.s32, faded.s32, n, 2);
+				chunk = faded.s32;
+			} else {
+				memcpy(faded.s16, chunk, (size_t)n * external_frame_bytes);
+				if (gain < 1024) fade_apply_s16(faded.s16, samples, gain);
+				if (ear != SINGLEEAR_STEREO) singleear_s16(ear, faded.s16, faded.s16, n, 2);
+				chunk = faded.s16;
+			}
 		}
-		snd_pcm_sframes_t got = chunk ? snd_pcm_writei(external_pcm, chunk, (snd_pcm_uframes_t)(count - written)) : -ENOMEM;
+		if (pcm_takes_s24(external_pcm, external_bits)) {
+			chunk = s24_from_s32(&external_s24, chunk, (size_t)n * (size_t)external_channels);
+		}
+		snd_pcm_sframes_t got = chunk ? snd_pcm_writei(external_pcm, chunk, (snd_pcm_uframes_t)n) : -ENOMEM;
 		if (got > 0) {
 			written += (int)got;
 			last_progress_ms = log_ms();
@@ -4881,6 +5054,9 @@ int audio_external_write(const void *frames, int count) {
 	pthread_mutex_unlock(&external_lock);
 	return written;
 }
+
+int audio_external_write(const void *frames, int count) { return external_write(frames, count, false); }
+int audio_external_write_passthrough(const void *frames, int count) { return external_write(frames, count, true); }
 
 void audio_external_end(void) {
 	pthread_mutex_lock(&external_lock);

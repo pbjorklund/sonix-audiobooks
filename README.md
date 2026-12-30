@@ -2,15 +2,38 @@
 
 An audiobook-focused fork of [Sonix Player](https://github.com/Tartarus6/sonix-player)
 for the original **HiBy R1**, written on LVGL. It keeps Sonix Player's complete
-music, audiobook and hardware experience and adds Audiobookshelf integration:
-browse a server library, download or link books, and listen offline with
-progress that syncs by itself once Wi-Fi is back.
+music, audiobook and hardware experience and adds offline listening for
+Audiobookshelf books and podcasts and TIDAL music. Audiobookshelf progress
+syncs when Wi-Fi is back.
 
 > **Compatibility:** the public Sonix Audiobooks release currently supports
 > the original HiBy R1 only. Do not install it on an R1 MIDI, R3 Pro II, or
-> another HiBy player. This fork tracks upstream closely; most of what it can
-> do is upstream's own and is in **[FEATURES.md](FEATURES.md)**. What the fork
-> adds is described in **[AUDIOBOOK_EDITION.md](AUDIOBOOK_EDITION.md)**.
+> another HiBy player. See [FEATURES.md](FEATURES.md) for inherited player
+> features, [AUDIOBOOK_EDITION.md](AUDIOBOOK_EDITION.md) for the audiobook
+> foundation, and [CHANGELOG.md](CHANGELOG.md) for this fork's changes.
+
+## Working on this repository
+
+Start with the [development guide](docs/DEVELOPMENT.md) for setup, host and target checks, original-R1 firmware packaging, ADB setup, SD installation and recovery, and cutting a release. For the standalone fork's R1 builds, use that guide's Sonix-runtime overlay rather than the stock-input packer described below.
+
+## Screenshots from the original HiBy R1
+
+Captured on firmware `1.3.1.26`. Open any screenshot to view it at full size.
+
+**Home and More**
+
+<a href="docs/screenshots/r1-v1.3.1.26/home-shortcuts.png"><img src="docs/screenshots/r1-v1.3.1.26/home-shortcuts.png" width="180" alt="Home with Audiobookshelf and TIDAL shortcuts"></a>
+<a href="docs/screenshots/r1-v1.3.1.26/more-menu.png"><img src="docs/screenshots/r1-v1.3.1.26/more-menu.png" width="180" alt="More menu with Wireless and local Audiobooks"></a>
+
+**Audiobookshelf and TIDAL**
+
+<a href="docs/screenshots/r1-v1.3.1.26/audiobookshelf-menu.png"><img src="docs/screenshots/r1-v1.3.1.26/audiobookshelf-menu.png" width="180" alt="Audiobookshelf menu with separate book and podcast downloads"></a>
+<a href="docs/screenshots/r1-v1.3.1.26/tidal-menu.png"><img src="docs/screenshots/r1-v1.3.1.26/tidal-menu.png" width="180" alt="TIDAL menu with Downloads, Saved for later, and Favourite albums"></a>
+
+**Control Center and sleep timer**
+
+<a href="docs/screenshots/r1-v1.3.1.26/control-center-tiles.png"><img src="docs/screenshots/r1-v1.3.1.26/control-center-tiles.png" width="180" alt="Control Center tiles with single-ear audio and the sleep timer"></a>
+<a href="docs/screenshots/r1-v1.3.1.26/sleep-timer-controls.png"><img src="docs/screenshots/r1-v1.3.1.26/sleep-timer-controls.png" width="180" alt="Sleep timer with 15, 30, and 60 minute presets and a daily schedule toggle"></a>
 
 ## Release 0.6.1
 Introduces the **Hat Blue** visual redesign: an iOS-inspired dark theme featuring a royal-blue `#135EDB` accent (matching the boot-screen gnome's knitted hat) on near-black `#08090C` screens with `#191B21` cards. Menu tiles are now flat with 22px rounded corners, and 37 menu icons have been restyled as layered blue-gradient artwork.
@@ -22,7 +45,7 @@ Introduces the **Hat Blue** visual redesign: an iOS-inspired dark theme featurin
 ## Quick Start (Installation)
 
 
-1. **Download** `r1.upt` from the **[latest release](https://github.com/yetisoldier/sonix-audiobooks/releases/latest)**.
+1. **Download** `r1.upt` from the **[latest release of this fork](https://github.com/pbjorklund/sonix-audiobooks/releases/latest)**.
 2. **Battery Check**: Charge the player **above 30%**.
 3. **Backup**: Keep a copy of the official HiBy R1 firmware for recovery.
 4. **Transfer**: Copy the `.upt` file to the **root of the microSD card**.
@@ -288,6 +311,8 @@ either is wrong. An image carrying the other player's name would offer that
 player's update to a device that cannot survive it.
 
 ### Streaming keys
+
+For this fork's original-R1 test and release images, keep keys in device userdata as described in the [development guide](docs/DEVELOPMENT.md#deploy-and-verify-on-the-original-r1). Do not use the upstream sealing workflow below for shared images.
 
 Tidal, Qobuz, Podcast Index and Last.fm need application keys, and they are
 not in this repository: provide your own (for Last.fm, an API account from
